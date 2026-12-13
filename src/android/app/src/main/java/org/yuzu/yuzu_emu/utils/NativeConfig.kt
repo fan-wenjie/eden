@@ -6,6 +6,13 @@
 
 package org.yuzu.yuzu_emu.utils
 
+import org.yuzu.yuzu_emu.backendCall
+
+import org.yuzu.yuzu_emu.Backend
+import org.yuzu.yuzu_emu.toApp
+import org.yuzu.yuzu_emu.toIpc
+
+
 import org.yuzu.yuzu_emu.model.GameDir
 import org.yuzu.yuzu_emu.overlay.model.OverlayControlData
 
@@ -16,25 +23,37 @@ object NativeConfig {
      * Loads global config.
      */
     @Synchronized
-    external fun initializeGlobalConfig()
+    fun initializeGlobalConfig() {
+        backendCall(Backend.stub::NativeConfig_initializeGlobalConfig)
+    }
+
 
     /**
      * Destroys the stored global config object. This does not save the existing config.
      */
     @Synchronized
-    external fun unloadGlobalConfig()
+    fun unloadGlobalConfig() {
+        backendCall(Backend.stub::NativeConfig_unloadGlobalConfig)
+    }
+
 
     /**
      * Reads values in the global config file and saves them.
      */
     @Synchronized
-    external fun reloadGlobalConfig()
+    fun reloadGlobalConfig() {
+        backendCall(Backend.stub::NativeConfig_reloadGlobalConfig)
+    }
+
 
     /**
      * Saves global settings values in memory to disk.
      */
     @Synchronized
-    external fun saveGlobalConfig()
+    fun saveGlobalConfig() {
+        backendCall(Backend.stub::NativeConfig_saveGlobalConfig)
+    }
+
 
     /**
      * Creates per-game config for the specified parameters. Must be unloaded once per-game config
@@ -45,113 +64,164 @@ object NativeConfig {
      * @param fileName Filename of the game, including its extension
      */
     @Synchronized
-    external fun initializePerGameConfig(programId: String, fileName: String)
+    fun initializePerGameConfig(programId: String, fileName: String) {
+        backendCall(Backend.stub::NativeConfig_initializePerGameConfig, programId, fileName)
+    }
+
 
     @Synchronized
-    external fun isPerGameConfigLoaded(): Boolean
+    fun isPerGameConfigLoaded(): Boolean = backendCall(Backend.stub::NativeConfig_isPerGameConfigLoaded)
+
 
     /**
      * Saves per-game settings values in memory to disk.
      */
     @Synchronized
-    external fun savePerGameConfig()
+    fun savePerGameConfig() {
+        backendCall(Backend.stub::NativeConfig_savePerGameConfig)
+    }
+
 
     /**
      * Destroys the stored per-game config object. This does not save the config.
      */
     @Synchronized
-    external fun unloadPerGameConfig()
+    fun unloadPerGameConfig() {
+        backendCall(Backend.stub::NativeConfig_unloadPerGameConfig)
+    }
+
 
     @Synchronized
-    external fun getBoolean(key: String, needsGlobal: Boolean): Boolean
+    fun getBoolean(key: String, needsGlobal: Boolean): Boolean = backendCall(Backend.stub::NativeConfig_getBoolean, key, needsGlobal)
+
 
     @Synchronized
-    external fun setBoolean(key: String, value: Boolean)
+    fun setBoolean(key: String, value: Boolean) {
+        backendCall(Backend.stub::NativeConfig_setBoolean, key, value)
+    }
+
 
     @Synchronized
-    external fun getByte(key: String, needsGlobal: Boolean): Byte
+    fun getByte(key: String, needsGlobal: Boolean): Byte = backendCall(Backend.stub::NativeConfig_getByte, key, needsGlobal)
+
 
     @Synchronized
-    external fun setByte(key: String, value: Byte)
+    fun setByte(key: String, value: Byte) {
+        backendCall(Backend.stub::NativeConfig_setByte, key, value)
+    }
+
 
     @Synchronized
-    external fun getShort(key: String, needsGlobal: Boolean): Short
+    fun getShort(key: String, needsGlobal: Boolean): Short {
+        return backendCall(Backend.stub::NativeConfig_getShort, key, needsGlobal).toShort()
+    }
 
     @Synchronized
-    external fun setShort(key: String, value: Short)
+    fun setShort(key: String, value: Short) {
+        backendCall(Backend.stub::NativeConfig_setShort, key, value.toInt())
+    }
 
     @Synchronized
-    external fun getUnsignedShort(key: String, needsGlobal: Boolean): Int
+    fun getUnsignedShort(key: String, needsGlobal: Boolean): Int = backendCall(Backend.stub::NativeConfig_getUnsignedShort, key, needsGlobal)
 
     @Synchronized
-    external fun setUnsignedShort(key: String, value: Int)
+    fun setUnsignedShort(key: String, value: Int) {
+        backendCall(Backend.stub::NativeConfig_setUnsignedShort, key, value)
+    }
 
     @Synchronized
-    external fun getInt(key: String, needsGlobal: Boolean): Int
+    fun getInt(key: String, needsGlobal: Boolean): Int = backendCall(Backend.stub::NativeConfig_getInt, key, needsGlobal)
+
 
     @Synchronized
-    external fun setInt(key: String, value: Int)
+    fun setInt(key: String, value: Int) {
+        backendCall(Backend.stub::NativeConfig_setInt, key, value)
+    }
+
 
     @Synchronized
-    external fun getFloat(key: String, needsGlobal: Boolean): Float
+    fun getFloat(key: String, needsGlobal: Boolean): Float = backendCall(Backend.stub::NativeConfig_getFloat, key, needsGlobal)
+
 
     @Synchronized
-    external fun setFloat(key: String, value: Float)
+    fun setFloat(key: String, value: Float) {
+        backendCall(Backend.stub::NativeConfig_setFloat, key, value)
+    }
+
 
     @Synchronized
-    external fun getLong(key: String, needsGlobal: Boolean): Long
+    fun getLong(key: String, needsGlobal: Boolean): Long = backendCall(Backend.stub::NativeConfig_getLong, key, needsGlobal)
+
 
     @Synchronized
-    external fun setLong(key: String, value: Long)
+    fun setLong(key: String, value: Long) {
+        backendCall(Backend.stub::NativeConfig_setLong, key, value)
+    }
+
 
     @Synchronized
-    external fun getString(key: String, needsGlobal: Boolean): String
+    fun getString(key: String, needsGlobal: Boolean): String = backendCall(Backend.stub::NativeConfig_getString, key, needsGlobal)
+
 
     @Synchronized
-    external fun setString(key: String, value: String)
+    fun setString(key: String, value: String) {
+        backendCall(Backend.stub::NativeConfig_setString, key, value)
+    }
 
-    external fun getIsRuntimeModifiable(key: String): Boolean
 
-    external fun getPairedSettingKey(key: String): String
+    fun getIsRuntimeModifiable(key: String): Boolean = backendCall(Backend.stub::NativeConfig_getIsRuntimeModifiable, key)
 
-    external fun getIsSwitchable(key: String): Boolean
+
+    fun getPairedSettingKey(key: String): String = backendCall(Backend.stub::NativeConfig_getPairedSettingKey, key)
+
+
+    fun getIsSwitchable(key: String): Boolean = backendCall(Backend.stub::NativeConfig_getIsSwitchable, key)
+
 
     @Synchronized
-    external fun usingGlobal(key: String): Boolean
+    fun usingGlobal(key: String): Boolean = backendCall(Backend.stub::NativeConfig_usingGlobal, key)
+
 
     @Synchronized
-    external fun setGlobal(key: String, global: Boolean)
+    fun setGlobal(key: String, global: Boolean) {
+        backendCall(Backend.stub::NativeConfig_setGlobal, key, global)
+    }
 
-    external fun getIsSaveable(key: String): Boolean
 
-    external fun getDefaultToString(key: String): String
+    fun getIsSaveable(key: String): Boolean = backendCall(Backend.stub::NativeConfig_getIsSaveable, key)
+
+
+    fun getDefaultToString(key: String): String = backendCall(Backend.stub::NativeConfig_getDefaultToString, key)
+
 
     /**
      * Gets every [GameDir] in AndroidSettings::values.game_dirs
      */
     @Synchronized
-    external fun getGameDirs(): Array<GameDir>
+    fun getGameDirs(): Array<GameDir> {
+        return backendCall(Backend.stub::NativeConfig_getGameDirs)
+            .map { it.toApp() }
+            .toTypedArray()
+    }
+
 
     /**
      * Clears the AndroidSettings::values.game_dirs array and replaces them with the provided array
      */
     @Synchronized
-    external fun setGameDirs(dirs: Array<GameDir>)
+    fun setGameDirs(dirs: Array<GameDir>) {
+        backendCall(Backend.stub::NativeConfig_setGameDirs, dirs.map { it.toIpc() }.toTypedArray())
+    }
+
 
     /**
      * Adds a single [GameDir] to the AndroidSettings::values.game_dirs array
      */
     @Synchronized
-    external fun addGameDir(dir: GameDir)
+    fun addGameDir(dir: GameDir) {
+        backendCall(Backend.stub::NativeConfig_addGameDir, dir.toIpc())
+    }
 
-    /**
-     * Gets an array of the addons that are disabled for a given game
-     *
-     * @param programId String representation of a game's program ID
-     * @return An array of disabled addons
-     */
-    @Synchronized
-    external fun getDisabledAddons(programId: String): Array<String>
 
     /**
      * Clears the disabled addons array corresponding to [programId] and replaces them
@@ -161,7 +231,10 @@ object NativeConfig {
      * @param disabledAddons Replacement array of disabled addons
      */
     @Synchronized
-    external fun setDisabledAddons(programId: String, disabledAddons: Array<String>)
+    fun setDisabledAddons(programId: String, disabledAddons: Array<String>) {
+        backendCall(Backend.stub::NativeConfig_setDisabledAddons, programId, disabledAddons)
+    }
+
 
     /**
      * Gets an array of [OverlayControlData] from settings
@@ -169,7 +242,12 @@ object NativeConfig {
      * @return An array of [OverlayControlData]
      */
     @Synchronized
-    external fun getOverlayControlData(): Array<OverlayControlData>
+    fun getOverlayControlData(): Array<OverlayControlData> {
+        return backendCall(Backend.stub::NativeConfig_getOverlayControlData)
+            .map { it.toApp() }
+            .toTypedArray()
+    }
+
 
     /**
      * Clears the AndroidSettings::values.overlay_control_data array and replaces its values
@@ -178,44 +256,82 @@ object NativeConfig {
      * @param overlayControlData Replacement array of [OverlayControlData]
      */
     @Synchronized
-    external fun setOverlayControlData(overlayControlData: Array<OverlayControlData>)
+    fun setOverlayControlData(overlayControlData: Array<OverlayControlData>) {
+        backendCall(
+            Backend.stub::NativeConfig_setOverlayControlData,
+            overlayControlData.map { it.toIpc() }.toTypedArray()
+        )
+    }
+
 
     @Synchronized
-    external fun getInputSettings(global: Boolean): Array<PlayerInput>
+    fun getInputSettings(global: Boolean): Array<PlayerInput> {
+        return backendCall(Backend.stub::NativeConfig_getInputSettings, global)
+            .map { it.toApp() }
+            .toTypedArray()
+    }
+
 
     @Synchronized
-    external fun setInputSettings(value: Array<PlayerInput>, global: Boolean)
+    fun setInputSettings(value: Array<PlayerInput>, global: Boolean) {
+        backendCall(
+            Backend.stub::NativeConfig_setInputSettings,
+            value.map { it.toIpc() }.toTypedArray(),
+            global
+        )
+    }
+
 
     /**
      * Saves control values for a specific player
      * Must be used when per game config is loaded
      */
     @Synchronized
-    external fun saveControlPlayerValues()
+    fun saveControlPlayerValues() {
+        backendCall(Backend.stub::NativeConfig_saveControlPlayerValues)
+    }
+
 
     /**
      * Directory paths getters and setters
      */
     @Synchronized
-    external fun getSaveDir(): String
+    fun getSaveDir(): String = backendCall(Backend.stub::NativeConfig_getSaveDir)
+
     @Synchronized
-    external fun getDefaultSaveDir(): String
+    fun getDefaultSaveDir(): String = backendCall(Backend.stub::NativeConfig_getDefaultSaveDir)
+
     @Synchronized
-    external fun setSaveDir(path: String)
+    fun setSaveDir(path: String) {
+        backendCall(Backend.stub::NativeConfig_setSaveDir, path)
+    }
+
     @Synchronized
-    external fun getNandDir(): String
+    fun getNandDir(): String = backendCall(Backend.stub::NativeConfig_getNandDir)
+
     @Synchronized
-    external fun setNandDir(path: String)
+    fun setNandDir(path: String) {
+        backendCall(Backend.stub::NativeConfig_setNandDir, path)
+    }
+
     @Synchronized
-    external fun getSdmcDir(): String
+    fun getSdmcDir(): String = backendCall(Backend.stub::NativeConfig_getSdmcDir)
+
     @Synchronized
-    external fun setSdmcDir(path: String)
+    fun setSdmcDir(path: String) {
+        backendCall(Backend.stub::NativeConfig_setSdmcDir, path)
+    }
+
 
     /**
      * External Content Provider
      */
     @Synchronized
-    external fun getExternalContentDirs(): Array<String>
+    fun getExternalContentDirs(): Array<String> = backendCall(Backend.stub::NativeConfig_getExternalContentDirs)
+
     @Synchronized
-    external fun setExternalContentDirs(dirs: Array<String>)
+    fun setExternalContentDirs(dirs: Array<String>) {
+        backendCall(Backend.stub::NativeConfig_setExternalContentDirs, dirs)
+    }
+
 }

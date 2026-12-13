@@ -181,12 +181,10 @@ endif()
 if(ANDROID)
     target_sources(
         common
-        PUBLIC fs/fs_android.cpp
-        fs/fs_android.h
-        android/android_common.cpp
-        android/android_common.h
-        android/id_cache.cpp
-        android/id_cache.h)
+        PUBLIC fs/fs_android.h)
+    # The Android backend reaches the Java layer through the frontend process; the
+    # implementation lives in the app's jni sources (jni/fs_android.cpp), so only
+    # the header is part of common.
 endif()
 
 if(ARCHITECTURE_x86_64)

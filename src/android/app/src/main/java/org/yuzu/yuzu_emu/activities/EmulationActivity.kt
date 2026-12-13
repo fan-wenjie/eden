@@ -20,8 +20,6 @@ import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.hardware.input.InputManager
 import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
@@ -45,7 +43,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.navigation.fragment.NavHostFragment
 import androidx.preference.PreferenceManager
+import org.yuzu.yuzu_emu.Backend
 import org.yuzu.yuzu_emu.NativeLibrary
+import org.yuzu.yuzu_emu.nativeSetMotionOrientation
+import org.yuzu.yuzu_emu.nativeStartMotion
+import org.yuzu.yuzu_emu.nativeStopMotion
 import org.yuzu.yuzu_emu.R
 import org.yuzu.yuzu_emu.YuzuApplication
 import org.yuzu.yuzu_emu.databinding.ActivityEmulationBinding
@@ -69,7 +71,7 @@ import kotlin.math.roundToInt
 import org.yuzu.yuzu_emu.utils.ForegroundService
 import androidx.core.os.BundleCompat
 
-class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager.InputDeviceListener {
+class EmulationActivity : AppCompatActivity(), InputManager.InputDeviceListener {
     private lateinit var binding: ActivityEmulationBinding
 
     var isActivityRecreated = false
@@ -79,10 +81,8 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
     private var touchDownTime: Long = 0
     private val maxTapDuration = 500L
 
-    private val gyro = FloatArray(3)
-    private val accel = FloatArray(3)
-    private var motionTimestamp: Long = 0
-    private var flipMotionOrientation: Boolean = false
+    @Volatile
+    private var displayRotation: Int = Surface.ROTATION_0
 
     private val actionPause = "ACTION_EMULATOR_PAUSE"
     private val actionPlay = "ACTION_EMULATOR_PLAY"
@@ -245,12 +245,21 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
     override fun onResume() {
         super.onResume()
+        displayRotation = this.display?.rotation ?: Surface.ROTATION_0
+        NativeLibrary.displayRotation = displayRotation
         nfcReader.startScanning()
         startMotionSensorListener()
         InputHandler.updateControllerData()
         notifyPhysicalControllerState()
 
         buildPictureInPictureParams()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        displayRotation = this.display?.rotation ?: Surface.ROTATION_0
+        NativeLibrary.displayRotation = displayRotation
+        nativeSetMotionOrientation(displayRotation)
     }
 
     override fun onPause() {
@@ -490,71 +499,6 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
             navHostFragment?.childFragmentManager?.fragments?.firstOrNull() as? org.yuzu.yuzu_emu.fragments.EmulationFragment
         emulationFragment?.onPhysicalControllerStateChanged(InputHandler.androidControllers.isNotEmpty())
     }
-
-    override fun onSensorChanged(event: SensorEvent) {
-        if (!NativeLibrary.isRunning() || NativeLibrary.isPaused()) {
-            return
-        }
-
-        val rotation = this.display?.rotation
-        if (rotation == Surface.ROTATION_90) {
-            flipMotionOrientation = true
-        }
-        if (rotation == Surface.ROTATION_270) {
-            flipMotionOrientation = false
-        }
-
-        if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-            if (flipMotionOrientation) {
-                accel[0] = event.values[1] / SensorManager.GRAVITY_EARTH
-                accel[1] = -event.values[0] / SensorManager.GRAVITY_EARTH
-            } else {
-                accel[0] = -event.values[1] / SensorManager.GRAVITY_EARTH
-                accel[1] = event.values[0] / SensorManager.GRAVITY_EARTH
-            }
-            accel[2] = -event.values[2] / SensorManager.GRAVITY_EARTH
-        }
-        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
-            // Investigate why sensor value is off by 6x
-            if (flipMotionOrientation) {
-                gyro[0] = -event.values[1] / 6.0f
-                gyro[1] = event.values[0] / 6.0f
-            } else {
-                gyro[0] = event.values[1] / 6.0f
-                gyro[1] = -event.values[0] / 6.0f
-            }
-            gyro[2] = event.values[2] / 6.0f
-        }
-
-        // Only update state on accelerometer data
-        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) {
-            return
-        }
-        val deltaTimestamp = (event.timestamp - motionTimestamp) / 1000
-        motionTimestamp = event.timestamp
-        NativeInput.onDeviceMotionEvent(
-            NativeInput.Player1Device,
-            deltaTimestamp,
-            gyro[0],
-            gyro[1],
-            gyro[2],
-            accel[0],
-            accel[1],
-            accel[2]
-        )
-        NativeInput.onDeviceMotionEvent(
-            NativeInput.ConsoleDevice,
-            deltaTimestamp,
-            gyro[0],
-            gyro[1],
-            gyro[2],
-            accel[0],
-            accel[1],
-            accel[2]
-        )
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor, i: Int) {}
 
     private fun enableFullscreenImmersive() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -815,21 +759,32 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
         emulationViewModel.setProgramChanged(programIndex)
     }
 
+    // Sampling runs in native code: SensorManager is only used once here to
+    // hand the NDK layer the metadata it cannot query (maximum range and
+    // maximum delay) and then to start the sensor thread. Samples go straight
+    // to the backend over the motion pipe instead of one Binder call each.
     private fun startMotionSensorListener() {
+        val motionFd = Backend.motionFd ?: return
         val sensorManager = this.getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         val accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME)
-        sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_GAME)
+        if (gyroSensor == null && accelSensor == null) {
+            return
+        }
+
+        nativeStartMotion(
+            motionFd.fd,
+            packageName,
+            gyroSensor?.maximumRange ?: 0.0f,
+            gyroSensor?.maxDelay?.toLong() ?: 0L,
+            accelSensor?.maximumRange ?: 0.0f,
+            accelSensor?.maxDelay?.toLong() ?: 0L
+        )
+        nativeSetMotionOrientation(displayRotation)
     }
 
     private fun stopMotionSensorListener() {
-        val sensorManager = this.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        val accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-
-        sensorManager.unregisterListener(this, gyroSensor)
-        sensorManager.unregisterListener(this, accelSensor)
+        nativeStopMotion()
     }
 
     companion object {

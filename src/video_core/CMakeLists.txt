@@ -7,7 +7,19 @@
 add_subdirectory(host_shaders)
 add_subdirectory(gpu_logging)
 
-if(LIBVA_FOUND)
+if(ANDROID)
+    set(PRESENT_MANAGER_SOURCES
+        renderer_vulkan/vk_present_manager_android.cpp
+        renderer_vulkan/vk_present_manager_android.h
+        renderer_vulkan/vk_present_manager_platform.h)
+else()
+    set(PRESENT_MANAGER_SOURCES
+        renderer_vulkan/vk_present_manager.cpp
+        renderer_vulkan/vk_present_manager.h
+        renderer_vulkan/vk_present_manager_platform.h)
+endif()
+
+if (LIBVA_FOUND)
     set_source_files_properties(host1x/ffmpeg.cpp
         PROPERTIES COMPILE_DEFINITIONS LIBVA_FOUND=1)
     list(APPEND FFmpeg_LIBRARIES ${LIBVA_LIBRARIES})
@@ -176,8 +188,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_master_semaphore.h
     renderer_vulkan/vk_pipeline_cache.cpp
     renderer_vulkan/vk_pipeline_cache.h
-    renderer_vulkan/vk_present_manager.cpp
-    renderer_vulkan/vk_present_manager.h
+    ${PRESENT_MANAGER_SOURCES}
     renderer_vulkan/vk_query_cache.cpp
     renderer_vulkan/vk_query_cache.h
     renderer_vulkan/vk_rasterizer.cpp

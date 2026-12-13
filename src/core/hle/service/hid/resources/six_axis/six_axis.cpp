@@ -111,7 +111,9 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
                     return;
                 }
                 state.attribute.is_connected.Assign(1);
-                state.delta_time = std::chrono::nanoseconds(5ms).count();
+                state.delta_time = hid_state.delta_time != 0
+                                       ? static_cast<s64>(hid_state.delta_time)
+                                       : std::chrono::nanoseconds(5ms).count();
                 state.accel = hid_state.accel;
                 state.gyro = hid_state.gyro;
                 state.rotation = hid_state.rotation;

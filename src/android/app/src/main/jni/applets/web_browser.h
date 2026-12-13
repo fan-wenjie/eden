@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <jni.h>
 #include <string>
 
 #include "core/frontend/applets/web_browser.h"
@@ -23,8 +22,5 @@ public:
     void OpenExternalWebPage(const std::string& external_url,
                              OpenWebPageCallback callback) const override;
 };
-
-void InitJNI(JNIEnv* env);
-void CleanupJNI(JNIEnv* env);
 
 } // namespace Common::Android::WebBrowser

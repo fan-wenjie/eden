@@ -10,7 +10,6 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import org.yuzu.yuzu_emu.features.input.NativeInput
-import org.yuzu.yuzu_emu.features.input.YuzuInputOverlayDevice
 import org.yuzu.yuzu_emu.features.input.YuzuPhysicalDevice
 
 object InputHandler {
@@ -150,12 +149,6 @@ object InputHandler {
 
     fun updateControllerData() {
         androidControllers = getDevices()
-        androidControllers.forEach {
-            NativeInput.registerController(it.value)
-        }
-
-        // Register the input overlay on a dedicated port for all player 1 vibrations
-        NativeInput.registerController(YuzuInputOverlayDevice(androidControllers.isEmpty(), 100))
         registeredControllers.clear()
         NativeInput.getInputDevices().forEach {
             registeredControllers.add(ParamPackage(it))

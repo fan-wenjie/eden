@@ -342,9 +342,17 @@ if (ENABLE_WEB_SERVICE)
     add_subdirectory(web_service)
 endif()
 
+# The preload library reserves the guest address space at a fixed location in
+# the dedicated backend process. It is only needed by (and only linked into)
+# the multiprocess Android executable; desktop platforms keep their existing
+# reservation logic.
+if (ANDROID)
+    add_subdirectory(preload)
+endif()
+
 if (ANDROID)
     add_subdirectory(android/app/src/main/jni)
-    target_include_directories(yuzu-android PRIVATE android/app/src/main)
+    target_include_directories(eden-android PRIVATE android/app/src/main)
 endif()
 
 include(GenerateDepHashes)

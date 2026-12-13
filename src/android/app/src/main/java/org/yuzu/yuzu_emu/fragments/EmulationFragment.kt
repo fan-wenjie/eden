@@ -520,8 +520,13 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                                     binding.root.post {
                                         if (binding.surfaceEmulation.holder.surface?.isValid == true && !emulationStarted) {
                                             emulationStarted = true
+                                            val holder = binding.surfaceEmulation.holder
+                                            val frame = holder.surfaceFrame
                                             emulationState.newSurface(
-                                                binding.surfaceEmulation.holder.surface
+                                                holder.surface,
+                                                0,
+                                                if (frame.width() > 0) frame.width() else binding.surfaceEmulation.width,
+                                                if (frame.height() > 0) frame.height() else binding.surfaceEmulation.height
                                             )
                                         }
                                     }
@@ -750,6 +755,19 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         onPhysicalControllerStateChanged(InputHandler.androidControllers.isNotEmpty())
 
         binding.surfaceEmulation.holder.addCallback(this)
+        // Recompute the overlay->surface offset after every layout pass (rotation, aspect
+        // switch, stretch/center) instead of a one-shot post. The offset is derived from the
+        // on-screen origins of the two views, not their sibling left/top.
+        binding.surfaceEmulation.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateSurfaceOverlayOffset()
+        }
+        updateSurfaceOverlayOffset()
+        binding.surfaceInputOverlay.postDelayed({
+            android.util.Log.i(
+                "EdenInput",
+                "overlay vis=${binding.surfaceInputOverlay.visibility} container=${binding.inputContainer.visibility} shown=${binding.surfaceInputOverlay.isShown} alpha=${binding.surfaceInputOverlay.alpha} touchListener=${binding.surfaceInputOverlay.hasOnClickListeners()} parent=${binding.surfaceInputOverlay.parent}"
+            )
+        }, 3000)
         binding.doneControlConfig.setOnClickListener { stopConfiguringControls() }
 
         binding.drawerLayout.addDrawerListener(object : DrawerListener {
@@ -1251,34 +1269,50 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 quickSettings.addPerGameConfigStatusIndicator(container)
             }
 
+            val useSpeedLimit = BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false)
+            val speedLimit = ShortSetting.RENDERER_SPEED_LIMIT.getShort(false)
+            val turboLimit = ShortSetting.RENDERER_TURBO_SPEED_LIMIT.getShort(false)
+            val slowLimit = ShortSetting.RENDERER_SLOW_SPEED_LIMIT.getShort(false)
+
             lateinit var slowSpeed: MaterialSwitch
             lateinit var turboSpeed: MaterialSwitch
 
             turboSpeed = quickSettings.addCustomToggle(
                 R.string.turbo_speed_limit,
-                NativeLibrary.isTurboMode(),
-                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
+                useSpeedLimit && speedLimit == turboLimit,
+                useSpeedLimit,
                 container
             ) { enabled ->
-                if (enabled)
+                if (enabled) {
                     slowSpeed.isChecked = false
-                NativeLibrary.setTurboSpeedLimit(enabled)
+                    BooleanSetting.RENDERER_USE_SPEED_LIMIT.setBoolean(true)
+                    ShortSetting.RENDERER_SPEED_LIMIT.setShort(turboLimit)
+                } else if (!slowSpeed.isChecked) {
+                    BooleanSetting.RENDERER_USE_SPEED_LIMIT.setBoolean(false)
+                }
             }!!
 
             slowSpeed = quickSettings.addCustomToggle(
                 R.string.slow_speed_limit,
-                NativeLibrary.isSlowMode(),
-                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
+                useSpeedLimit && speedLimit == slowLimit,
+                useSpeedLimit,
                 container
             ) { enabled ->
-                if (enabled)
+                if (enabled) {
                     turboSpeed.isChecked = false
-                NativeLibrary.setSlowSpeedLimit(enabled)
+                    BooleanSetting.RENDERER_USE_SPEED_LIMIT.setBoolean(true)
+                    ShortSetting.RENDERER_SPEED_LIMIT.setShort(slowLimit)
+                } else if (!turboSpeed.isChecked) {
+                    BooleanSetting.RENDERER_USE_SPEED_LIMIT.setBoolean(false)
+                }
             }!!
+
+            turboSpeed.isEnabled = useSpeedLimit
+            slowSpeed.isEnabled = useSpeedLimit
 
             quickSettings.addCustomToggle(
                 R.string.frame_limit_enable,
-                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
+                useSpeedLimit,
                 true,
                 container
             ) { enabled ->
@@ -1290,7 +1324,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 turboSpeed.isEnabled = enabled
                 slowSpeed.isEnabled = enabled
 
-                NativeLibrary.setStandardSpeedLimit(enabled)
+                BooleanSetting.RENDERER_USE_SPEED_LIMIT.setBoolean(enabled)
             }!!
 
             quickSettings.addSliderSetting(
@@ -1960,6 +1994,45 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Maps the full-screen input overlay onto the centered SurfaceView. The offset is the
+     * difference of the two views' on-screen origins (they live in separate containers, so
+     * sibling left/top alone is not enough), and the bounds are the SurfaceView's measured
+     * size. Touchscreen passthrough outside these bounds is dropped by the overlay.
+     */
+    private fun updateSurfaceOverlayOffset() {
+        val b = _binding ?: return
+        val surface = b.surfaceEmulation
+        val overlay = b.surfaceInputOverlay
+        val surfaceLoc = IntArray(2)
+        val overlayLoc = IntArray(2)
+        surface.getLocationOnScreen(surfaceLoc)
+        overlay.getLocationOnScreen(overlayLoc)
+        overlay.surfaceOffsetX = surfaceLoc[0] - overlayLoc[0]
+        overlay.surfaceOffsetY = surfaceLoc[1] - overlayLoc[1]
+        overlay.surfaceWidth = surface.width
+        overlay.surfaceHeight = surface.height
+
+        // The touch mapping size is the SurfaceView measured size: it is the single source
+        // for surfaceWidth/Height, and the holder surfaceFrame is only a cross-check. A
+        // mismatch means layout and the surface buffer are out of sync; do NOT fall back to
+        // the holder frame for mapping (that would silently use a stale size). Request a
+        // remeasure so the surface catches up; the measured size remains authoritative.
+        // Backend layout vs AHB/swapchain extent mismatch is enforced on the C++ present
+        // side: front_vulkan.cpp drops the frame and recreates the swapchain instead of
+        // scaling, so no stale backend dimension reaches the touch mapping here.
+        val frame = surface.holder.surfaceFrame
+        if (frame.width() > 0 && frame.height() > 0 &&
+            (frame.width() != surface.width || frame.height() != surface.height)
+        ) {
+            Log.error(
+                "[EmulationFragment] surface size mismatch: measured=${surface.width}x" +
+                    "${surface.height} holder=${frame.width()}x${frame.height()}; remeasuring"
+            )
+            surface.requestLayout()
+        }
+    }
+
     private fun updateScreenLayout() {
         val b = _binding ?: return
         val verticalAlignment =
@@ -1983,10 +2056,24 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             }
 
             EmulationVerticalAlignment.Center -> {
-                b.surfaceEmulation.setAspectRatio(null)
-                b.surfaceEmulation.updateLayoutParams {
-                    width = ViewGroup.LayoutParams.MATCH_PARENT
-                    height = ViewGroup.LayoutParams.MATCH_PARENT
+                if (aspectRatio != null) {
+                    // Fixed-ratio centered SurfaceView: the view keeps the guest aspect ratio
+                    // (e.g. 16:9 -> 2240x1260 on a 2800x1260 landscape screen, left=280) and
+                    // the Android compositor letterboxes it. Only Stretch (aspectRatio == null)
+                    // fills the whole parent.
+                    b.surfaceEmulation.setAspectRatio(aspectRatio)
+                    val params = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    params.gravity = Gravity.CENTER
+                    b.surfaceEmulation.layoutParams = params
+                } else {
+                    b.surfaceEmulation.setAspectRatio(null)
+                    b.surfaceEmulation.updateLayoutParams {
+                        width = ViewGroup.LayoutParams.MATCH_PARENT
+                        height = ViewGroup.LayoutParams.MATCH_PARENT
+                    }
                 }
             }
 
@@ -2061,7 +2148,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                     lifecycleScope.launch {
                         driverViewModel.isInteractionAllowed.collect { allowed ->
                             if (allowed && holder.surface.isValid) {
-                                emulationState.newSurface(holder.surface)
+                                emulationState.newSurface(holder.surface, format, width, height)
                             }
                         }
                     }
@@ -2069,11 +2156,11 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 }
             }
 
-            emulationState.newSurface(holder.surface)
+            emulationState.newSurface(holder.surface, format, width, height)
         } else {
             // Surface changed due to rotation/config change
             // Only update surface reference, don't trigger state changes
-            emulationState.updateSurfaceReference(holder.surface)
+            emulationState.updateSurfaceReference(holder.surface, format, width, height)
         }
         updatePausedFrameVisibility()
     }
@@ -2424,6 +2511,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     ) {
         private var state: State
         private var surface: Surface? = null
+        private var surfaceFormat: Int = 0
+        private var surfaceWidth: Int = 0
+        private var surfaceHeight: Int = 0
         lateinit var emulationThread: Thread
 
         init {
@@ -2500,7 +2590,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 return
             }
 
-            NativeLibrary.surfaceChanged(currentSurface)
+            NativeLibrary.surfaceChanged(
+                currentSurface,
+                surfaceFormat,
+                surfaceWidth,
+                surfaceHeight
+            )
             Log.debug("[EmulationFragment] Resuming emulation.")
             NativeLibrary.unpauseEmulation()
             NativeLibrary.playTimeManagerStart()
@@ -2519,8 +2614,11 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
         // Surface callbacks
         @Synchronized
-        fun newSurface(surface: Surface?) {
+        fun newSurface(surface: Surface?, format: Int = 0, width: Int = 0, height: Int = 0) {
             this.surface = surface
+            this.surfaceFormat = format
+            this.surfaceWidth = width
+            this.surfaceHeight = height
             if (this.surface != null) {
                 runWithValidSurface()
             }
@@ -2529,15 +2627,18 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         @Synchronized
         fun updateSurface() {
             if (surface != null && state == State.RUNNING) {
-                NativeLibrary.surfaceChanged(surface)
+                NativeLibrary.surfaceChanged(surface, surfaceFormat, surfaceWidth, surfaceHeight)
             }
         }
 
         @Synchronized
-        fun updateSurfaceReference(surface: Surface?) {
+        fun updateSurfaceReference(surface: Surface?, format: Int = 0, width: Int = 0, height: Int = 0) {
             this.surface = surface
+            this.surfaceFormat = format
+            this.surfaceWidth = width
+            this.surfaceHeight = height
             if (this.surface != null && state == State.RUNNING) {
-                NativeLibrary.surfaceChanged(this.surface)
+                NativeLibrary.surfaceChanged(this.surface, format, width, height)
             }
         }
 
@@ -2551,6 +2652,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 }
                 NativeLibrary.surfaceDestroyed()
                 surface = null
+                surfaceFormat = 0
+                surfaceWidth = 0
+                surfaceHeight = 0
                 Log.debug("[EmulationFragment] Surface destroyed.")
                 when (state) {
                     State.PAUSED -> Log.debug(
@@ -2576,7 +2680,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
             when (state) {
                 State.STOPPED -> {
-                    NativeLibrary.surfaceChanged(currentSurface)
+                    NativeLibrary.surfaceChanged(
+                        currentSurface,
+                        surfaceFormat,
+                        surfaceWidth,
+                        surfaceHeight
+                    )
                     emulationThread = Thread({
                         Log.debug("[EmulationFragment] Starting emulation thread.")
                         NativeLibrary.run(gamePath, programIndex, true)

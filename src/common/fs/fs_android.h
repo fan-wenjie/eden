@@ -3,21 +3,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
-#include <vector>
-#include <jni.h>
 
 namespace Common::FS::Android {
-
-static JavaVM* g_jvm = nullptr;
-static jclass native_library = nullptr;
-
-static jmethodID s_get_parent_directory;
-static jmethodID s_get_filename;
-static jmethodID s_get_size;
-static jmethodID s_is_directory;
-static jmethodID s_file_exists;
-static jmethodID s_open_content_uri;
 
 enum class OpenMode {
     Read,
@@ -29,10 +18,6 @@ enum class OpenMode {
     ReadWriteTruncate,
     Never
 };
-
-void RegisterCallbacks(JNIEnv* env, jclass clazz);
-
-void UnRegisterCallbacks();
 
 bool IsContentUri(const std::string& path);
 

@@ -17,8 +17,20 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     [[maybe_unused]] Core::Frontend::GraphicsContext* context) {
     LOG_DEBUG(Render_Vulkan, "Looking for a Vulkan library");
 #if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)
-    // Android manages its Vulkan driver from the frontend.
-    return context->GetDriverLibrary();
+    // Android manages its Vulkan driver from the frontend. The IPC backend can
+    // run without that hand-off having happened (or after it failed), so fall
+    // back to opening the public loader ourselves.
+    auto library = context->GetDriverLibrary();
+    if (library && library->IsOpen()) {
+        return library;
+    }
+    LOG_WARNING(Render_Vulkan, "Android driver library was not provided or is closed, opening "
+                               "libvulkan.so directly");
+    auto fallback = std::make_shared<Common::DynamicLibrary>("libvulkan.so");
+    if (!fallback->IsOpen()) {
+        LOG_ERROR(Render_Vulkan, "Failed to open libvulkan.so directly");
+    }
+    return fallback;
 #else
     auto library = std::make_shared<Common::DynamicLibrary>();
 #ifdef __APPLE__

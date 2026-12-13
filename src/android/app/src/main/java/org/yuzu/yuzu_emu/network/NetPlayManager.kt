@@ -3,6 +3,9 @@
 
 package org.yuzu.yuzu_emu.network
 
+import org.yuzu.yuzu_emu.Backend
+import org.yuzu.yuzu_emu.backendCall
+
 import android.app.Activity
 import android.content.Context
 import android.net.ConnectivityManager
@@ -19,7 +22,7 @@ import java.net.Inet4Address
 import androidx.core.content.edit
 
 object NetPlayManager {
-    external fun netPlayCreateRoom(
+    fun netPlayCreateRoom(
         ipAddress: String,
         port: Int,
         username: String,
@@ -29,26 +32,58 @@ object NetPlayManager {
         roomName: String,
         maxPlayers: Int,
         isPublic: Boolean
-    ): Int
+    ): Int = backendCall {
+        Backend.stub.NetPlayManager_netPlayCreateRoom(
+            ipAddress,
+            port,
+            username,
+            preferredGameName,
+            preferredGameId,
+            password,
+            roomName,
+            maxPlayers,
+            isPublic
+        )
+    }
 
-    external fun netPlayJoinRoom(
+    fun netPlayJoinRoom(
         ipAddress: String,
         port: Int,
         username: String,
         password: String
-    ): Int
+    ) = backendCall(Backend.stub::NetPlayManager_netPlayJoinRoom, ipAddress, port, username, password)
 
-    external fun netPlayRoomInfo(): Array<String>
-    external fun netPlayIsJoined(): Boolean
-    external fun netPlayIsHostedRoom(): Boolean
-    external fun netPlaySendMessage(msg: String)
-    external fun netPlayKickUser(username: String)
-    external fun netPlayLeaveRoom()
-    external fun netPlayIsModerator(): Boolean
-    external fun netPlayGetBanList(): Array<String>
-    external fun netPlayBanUser(username: String)
-    external fun netPlayUnbanUser(username: String)
-    external fun netPlayGetPublicRooms(): Array<String>
+
+    fun netPlayRoomInfo() =
+        backendCall(Backend.stub::NetPlayManager_netPlayRoomInfo)
+
+    fun netPlayIsJoined() =
+        backendCall(Backend.stub::NetPlayManager_netPlayIsJoined)
+
+    fun netPlaySendMessage(msg: String) =
+        backendCall(Backend.stub::NetPlayManager_netPlaySendMessage, msg)
+
+    fun netPlayKickUser(username: String) =
+        backendCall(Backend.stub::NetPlayManager_netPlayKickUser, username)
+
+    fun netPlayLeaveRoom() =
+        backendCall(Backend.stub::NetPlayManager_netPlayLeaveRoom)
+
+    fun netPlayIsModerator() =
+        backendCall(Backend.stub::NetPlayManager_netPlayIsModerator)
+
+    fun netPlayGetBanList() =
+        backendCall(Backend.stub::NetPlayManager_netPlayGetBanList)
+
+    fun netPlayBanUser(username: String) =
+        backendCall(Backend.stub::NetPlayManager_netPlayBanUser, username)
+
+    fun netPlayUnbanUser(username: String) =
+        backendCall(Backend.stub::NetPlayManager_netPlayUnbanUser, username)
+
+    fun netPlayGetPublicRooms() =
+        backendCall(Backend.stub::NetPlayManager_netPlayGetPublicRooms)
+
 
     data class RoomInfo(
         val name: String,

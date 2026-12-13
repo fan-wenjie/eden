@@ -13,19 +13,30 @@
 
 namespace AndroidSettings {
 
-    struct GameDir {
-        std::string path;
-        bool deep_scan = false;
-    };
+// These types are shared with the frontend process over the protobuf IPC
+// channel; ipc_converters.cpp translates them to/from eden::ipc messages.
+enum class DirectoryType {
+    GAME,
+    EXTERNAL_CONTENT,
+};
 
-    struct OverlayControlData {
-        std::string id;
-        bool enabled;
-        std::pair<double, double> landscape_position;
-        std::pair<double, double> portrait_position;
-        std::pair<double, double> foldable_position;
-        float individual_scale;
-    };
+struct GameDir {
+    std::string path;
+    bool deep_scan = false;
+    DirectoryType type = DirectoryType::GAME;
+};
+
+struct OverlayControlData {
+    std::string id;
+    bool enabled = false;
+    double landscape_position_x = 0.0;
+    double landscape_position_y = 0.0;
+    double portrait_position_x = 0.0;
+    double portrait_position_y = 0.0;
+    double foldable_position_x = 0.0;
+    double foldable_position_y = 0.0;
+    float individual_scale = 0.0f;
+};
 
     struct Values {
         Settings::Linkage linkage;
@@ -71,19 +82,16 @@ namespace AndroidSettings {
 
         // Input/performance overlay settings
         std::vector<OverlayControlData> overlay_control_data;
+        // Keys the Compose overlay reads by name; they must be part of the linkage or
+        // every per-frame lookup fails and floods the log.
+        Settings::Setting<s32> overlay_color{linkage, 0, "overlay_color",
+                                             Settings::Category::Overlay};
+        Settings::Setting<std::string> overlay_control_colors{linkage, "", "overlay_control_colors",
+                                                              Settings::Category::Overlay};
         Settings::Setting<s32> overlay_scale{linkage, 50, "control_scale",
                                              Settings::Category::Overlay};
         Settings::Setting<s32> overlay_opacity{linkage, 100, "control_opacity",
                                                Settings::Category::Overlay};
-        // Overlay base color; 0 means follow the app theme ([OverlayColors.FOLLOW_APP_THEME]).
-        Settings::Setting<s32> overlay_color{linkage, 0, "overlay_color",
-                                             Settings::Category::Overlay,
-                                             Settings::Specialization::Default, true, true};
-        // Per-control tints, "id=AARRGGBB,id=AARRGGBB". Empty means every control uses the base color.
-        Settings::Setting<std::string> overlay_control_colors{linkage, "", "overlay_control_colors",
-                                                              Settings::Category::Overlay,
-                                                              Settings::Specialization::Default, true,
-                                                              true};
 
         Settings::Setting<bool> joystick_rel_center{linkage, true, "joystick_rel_center",
                                                     Settings::Category::Overlay};
@@ -156,7 +164,7 @@ namespace AndroidSettings {
                                                       &show_performance_overlay};
 
 
-        Settings::SwitchableSetting<s32> pipeline_worker_count{linkage, 2, "pipeline_worker_count",
+        Settings::Setting<s32> pipeline_worker_count{linkage, 4, "pipeline_worker_count",
                                  Settings::Category::Android,
                                  Settings::Specialization::Default,
                                  true,

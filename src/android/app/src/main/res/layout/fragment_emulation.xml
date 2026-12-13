@@ -16,7 +16,8 @@
         <FrameLayout
             android:id="@+id/emulation_container"
             android:layout_width="match_parent"
-            android:layout_height="match_parent">
+            android:layout_height="match_parent"
+            android:background="@android:color/black">
 
             <!-- This is what everything is rendered to during emulation -->
             <org.yuzu.yuzu_emu.views.FixedRatioSurfaceView

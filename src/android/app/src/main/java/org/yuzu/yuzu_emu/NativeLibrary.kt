@@ -6,6 +6,13 @@
 
 package org.yuzu.yuzu_emu
 
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
+import org.json.JSONArray
+import org.json.JSONException
+
 import android.content.DialogInterface
 import android.net.Uri
 import android.text.Html
@@ -16,10 +23,8 @@ import android.widget.TextView
 import androidx.annotation.Keep
 import androidx.core.net.toUri
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import org.libsdl.app.SDL
 import java.lang.ref.WeakReference
 import org.yuzu.yuzu_emu.activities.EmulationActivity
-import org.yuzu.yuzu_emu.fragments.CoreErrorDialogFragment
 import org.yuzu.yuzu_emu.utils.DocumentsTree
 import org.yuzu.yuzu_emu.utils.FileUtil
 import org.yuzu.yuzu_emu.utils.Log
@@ -34,6 +39,16 @@ import org.yuzu.yuzu_emu.applets.web.WebBrowser
  * with the native side of the Yuzu code.
  */
 object NativeLibrary {
+    /** Last display rotation reported by the activity; sent with SurfaceInfo. */
+    @Volatile
+    var displayRotation: Int = Surface.ROTATION_0
+
+    // Frontend-owned Surface identity. The pointer / Java object itself never
+    // crosses the process boundary; the backend only receives this opaque id.
+    private val nextSurfaceId = AtomicLong(0L)
+    private var activeSurface: Surface? = null
+    private var activeSurfaceId: Long = 0L
+
     @Keep
     class RuntimeCheat(
         val id: Int,
@@ -66,14 +81,67 @@ object NativeLibrary {
     @JvmField
     var sEmulationActivity = WeakReference<EmulationActivity?>(null)
 
-    init {
-        try {
-            System.loadLibrary("yuzu-android")
-            SDL.setupJNI()
-            initJvm()
-        } catch (ex: UnsatisfiedLinkError) {
-            error("[NativeLibrary] $ex")
+    /** Progress sink for install/verify calls issued through the IPC backend. */
+    var progressCallback = WeakReference<(max: Long, progress: Long) -> Boolean>(null)
+
+    private lateinit var mainLooperHandler: Handler
+
+    private var exitCode = 0
+
+    fun waitForMainLooper() {
+        while (!(::mainLooperHandler.isInitialized)) {
+            Thread.yield()
         }
+    }
+
+    fun postToMainLooper(r: Runnable) {
+        // During early start-up (before the backend handler thread has created
+        // its looper) there is no handler yet; run inline instead of blocking.
+        if (!::mainLooperHandler.isInitialized) {
+            r.run()
+            return
+        }
+        val thread = Thread.currentThread()
+        mainLooperHandler.post {
+            try {
+                r.run()
+            } catch (e: Exception) {
+                e.printStackTrace()
+                this.stopMainLooper(-1)
+            } finally {
+                LockSupport.unpark(thread)
+            }
+        }
+        LockSupport.park()
+    }
+
+    fun startMainLooper(): Int {
+        if (::mainLooperHandler.isInitialized)
+            return 0
+        Looper.prepare()
+        Looper.myLooper()?.let {
+            mainLooperHandler = Handler(it)
+        }
+        Looper.loop()
+        return exitCode
+    }
+
+    fun stopMainLooper(code: Int) {
+        if (::mainLooperHandler.isInitialized) {
+            this.exitCode = code
+            mainLooperHandler.looper.quit()
+        }
+    }
+
+    /**
+     * Forwards backend progress reports to the callback registered by the
+     * install/verify call that is currently in flight.
+     * @param max maximum value of progress
+     * @param progress current value of progress
+     * @return true if cancel.
+     */
+    fun updateProgress(max: Long, progress: Long): Boolean {
+        return progressCallback.get()?.invoke(max, progress) ?: false
     }
 
     @Keep
@@ -149,232 +217,294 @@ object NativeLibrary {
         return FileUtil.getExtension(source.toUri())
     }
 
-    external fun setAppDirectory(directory: String)
+    fun setAppDirectory(directory: String) {
+        backendCall(Backend.stub::NativeLibrary_setAppDirectory, directory)
+    }
+
 
     /**
      * Installs a nsp or xci file to nand
      * @param filename String representation of file uri
      * @return int representation of [InstallResult]
      */
-    external fun installFileToNand(
+    fun installFileToNand(
         filename: String,
         callback: (max: Long, progress: Long) -> Boolean
-    ): Int
+    ): Int {
+        progressCallback = WeakReference(callback)
+        return backendCall(Backend.stub::NativeLibrary_installFileToNand, filename)
+    }
 
-    external fun doesUpdateMatchProgram(programId: String, updatePath: String): Boolean
+    fun doesUpdateMatchProgram(programId: String, updatePath: String): Boolean = backendCall(Backend.stub::NativeLibrary_doesUpdateMatchProgram, programId, updatePath)
 
-    external fun initializeGpuDriver(
+
+    fun initializeGpuDriver(
         hookLibDir: String?,
         customDriverDir: String?,
         customDriverName: String?,
         fileRedirectDir: String?
-    )
+    ) {
+        backendCall(Backend.stub::NativeLibrary_initializeGpuDriver, hookLibDir ?: "", customDriverDir ?: "", customDriverName ?: "", fileRedirectDir ?: "")
+    }
 
-    external fun reloadKeys(): Boolean
 
-    external fun initializeSystem(reload: Boolean)
+    fun reloadKeys(): Boolean = backendCall(Backend.stub::NativeLibrary_reloadKeys)
+
+
+    fun initializeSystem(reload: Boolean) {
+        backendCall(Backend.stub::NativeLibrary_initializeSystem, reload)
+    }
+
 
     /**
      * Begins emulation.
      */
-    external fun run(path: String?, programIndex: Int, frontendInitiated: Boolean)
+    fun run(path: String?, programIndex: Int, frontendInitiated: Boolean) {
+        backendCall(Backend.stub::NativeLibrary_run, path ?: "", programIndex, frontendInitiated)
+    }
 
     // Surface Handling
-    external fun surfaceChanged(surf: Surface?)
 
-    external fun surfaceDestroyed()
+    @Synchronized
+    private fun surfaceIdFor(surface: Surface?): Long {
+        if (surface == null) {
+            activeSurface = null
+            activeSurfaceId = 0L
+            return 0L
+        }
+        if (activeSurface !== surface) {
+            activeSurface = surface
+            activeSurfaceId = nextSurfaceId.incrementAndGet()
+            Log.debug("[NativeLibrary] New Surface id=$activeSurfaceId")
+        }
+        return activeSurfaceId
+    }
 
-    external fun getAppletCaptureBuffer(): ByteArray
-    external fun getAppletCaptureWidth(): Int
-    external fun getAppletCaptureHeight(): Int
+    fun surfaceChanged(
+        width: Int,
+        height: Int,
+        format: Int = 0,
+        rotation: Int = displayRotation,
+        valid: Boolean = true,
+        surfaceId: Long = 0L
+    ) {
+        backendCall(
+            Backend.stub::NativeLibrary_surfaceChanged,
+            width,
+            height,
+            format,
+            rotation,
+            valid,
+            surfaceId
+        )
+    }
+
+    fun surfaceChanged(surf: Surface?, format: Int = 0, width: Int = 0, height: Int = 0) {
+        // The Surface object cannot cross the process boundary. The frontend
+        // keeps the real ANativeWindow; the backend receives the actual
+        // Surface extent plus format/rotation/valid in SurfaceInfo fields.
+        val surfaceId = surfaceIdFor(surf)
+        nativePresentSurfaceChanged(surf, width, height)
+        if (surf == null) {
+            surfaceChanged(0, 0, format, displayRotation, false, 0L)
+            return
+        }
+        surfaceChanged(
+            width,
+            height,
+            format,
+            displayRotation,
+            width > 0 && height > 0,
+            surfaceId
+        )
+    }
+
+    fun surfaceDestroyed() {
+        nativePresentSurfaceDestroyed()
+        surfaceIdFor(null)
+        backendCall(Backend.stub::NativeLibrary_surfaceDestroyed)
+    }
+
+
+    fun getAppletCaptureBuffer(): ByteArray = backendCall(Backend.stub::NativeLibrary_getAppletCaptureBuffer)
+
+    fun getAppletCaptureWidth(): Int = backendCall(Backend.stub::NativeLibrary_getAppletCaptureWidth)
+
+    fun getAppletCaptureHeight(): Int = backendCall(Backend.stub::NativeLibrary_getAppletCaptureHeight)
+
 
     /**
      * Unpauses emulation from a paused state.
      */
-    external fun unpauseEmulation()
+    fun unpauseEmulation() {
+        backendCall(Backend.stub::NativeLibrary_unpauseEmulation)
+    }
+
 
     /**
      * Pauses emulation.
      */
-    external fun pauseEmulation()
+    fun pauseEmulation() {
+        backendCall(Backend.stub::NativeLibrary_pauseEmulation)
+    }
+
 
     /**
      * Stops emulation.
      */
-    external fun stopEmulation()
+    fun stopEmulation() {
+        backendCall(Backend.stub::NativeLibrary_stopEmulation)
+    }
+
 
     /**
      * Returns true if emulation is running (or is paused).
      */
-    external fun isRunning(): Boolean
+    fun isRunning(): Boolean = backendCall(Backend.stub::NativeLibrary_isRunning)
+
 
     /**
      * Returns true if emulation is paused.
      */
-    external fun isPaused(): Boolean
+    fun isPaused(): Boolean = backendCall(Backend.stub::NativeLibrary_isPaused)
 
-    external fun getRuntimeCheats(): Array<RuntimeCheat>
+
+    fun getRuntimeCheats(): Array<RuntimeCheat> {
+        val json = backendCall(Backend.stub::NativeLibrary_getRuntimeCheats)
+            .toString(Charsets.UTF_8)
+        return try {
+            val array = JSONArray(json)
+            Array(array.length()) { index ->
+                val entry = array.getJSONObject(index)
+                RuntimeCheat(
+                    entry.getInt("id"),
+                    entry.getString("name"),
+                    entry.getBoolean("enabled"),
+                    entry.getBoolean("isMaster"),
+                    entry.getInt("type"),
+                    entry.getInt("parentId")
+                )
+            }
+        } catch (e: JSONException) {
+            emptyArray()
+        }
+    }
 
     /**
      * Toggles a cheat, or every regular cheat in a group or in the whole list ([RuntimeCheat.ROOT]).
      */
-    external fun setRuntimeCheatEnabled(id: Int, enabled: Boolean): Boolean
+    fun setRuntimeCheatEnabled(id: Int, enabled: Boolean): Boolean = backendCall(Backend.stub::NativeLibrary_setRuntimeCheatEnabled, id, enabled)
+
 
     /**
      * Returns the performance stats for the current game
      */
-    external fun getPerfStats(): DoubleArray
+    fun getPerfStats(): DoubleArray = backendCall(Backend.stub::NativeLibrary_getPerfStats)
+
 
     /**
      * Returns the number of shaders being built
      */
-    external fun getShadersBuilding(): Int
+    fun getShadersBuilding(): Int = backendCall(Backend.stub::NativeLibrary_getShadersBuilding)
+
 
     /**
      * Returns the current CPU backend.
      */
-    external fun getCpuBackend(): String
+    fun getCpuBackend(): String = backendCall(Backend.stub::NativeLibrary_getCpuBackend)
+
 
     /**
      * Returns the current GPU Driver.
      */
-    external fun getGpuDriver(): String
+    fun getGpuDriver(): String = backendCall(Backend.stub::NativeLibrary_getGpuDriver)
 
-    external fun applySettings()
 
-    external fun logSettings()
+    fun applySettings() {
+        backendCall(Backend.stub::NativeLibrary_applySettings)
+    }
 
-    external fun refreshThreadPolicies()
 
-    external fun GetDebugKnobAt(index: Int): Boolean
+    fun logSettings() {
+        backendCall(Backend.stub::NativeLibrary_logSettings)
+    }
 
-    /**
-     * Set the current speed limit to the configured turbo speed.
-     */
-    external fun setTurboSpeedLimit(enabled: Boolean)
 
-    /**
-     * Set the current speed limit to the configured slow speed.
-     */
-    external fun setSlowSpeedLimit(enabled: Boolean)
+    fun refreshThreadPolicies() {
+        backendCall(Backend.stub::NativeLibrary_refreshThreadPolicies)
+    }
 
-    /**
-     * Set the current speed limit to the configured standard speed.
-     */
-    external fun setStandardSpeedLimit(enabled: Boolean)
-
-    external fun isTurboMode(): Boolean
-    external fun isSlowMode(): Boolean
 
     /**
      * Returns Vulkan driver version / API version / GPU model
      */
-    external fun getVulkanDriverVersion(): String
-    external fun getVulkanApiVersion(): String
-    external fun getGpuModel(): String
+    fun getVulkanDriverVersion(): String = backendCall(Backend.stub::NativeLibrary_getVulkanDriverVersion)
+
+    fun getVulkanApiVersion(): String = backendCall(Backend.stub::NativeLibrary_getVulkanApiVersion)
+
+    fun getGpuModel(): String = backendCall(Backend.stub::NativeLibrary_getGpuModel)
+
 
     /**
      * Returns a summary of detailed information about the CPU.
      */
-    external fun getCpuSummary(): String
+    fun getCpuSummary(): String = backendCall(Backend.stub::NativeLibrary_getCpuSummary)
+
 
     /**
      * Checks for available updates.
      */
-    external fun checkForUpdate(): UpdateResult?
+    fun checkForUpdate(): UpdateResult? {
+        val result = backendCall(Backend.stub::NativeLibrary_checkForUpdate)
+        if (result.size < 4) {
+            return null
+        }
+        return UpdateResult(
+            tag = result[0],
+            title = result[1],
+            body = result[2],
+            url = result[3],
+            assets = result.drop(4).toMutableList()
+        )
+    }
 
     /**
      * Returns whether the update checker is enabled through CMAKE options.
      */
-    external fun isUpdateCheckerEnabled(): Boolean
+    fun isUpdateCheckerEnabled(): Boolean = backendCall(Backend.stub::NativeLibrary_isUpdateCheckerEnabled)
 
-    /**
-     * Returns whether or not this is a nightly build.
-     */
-    external fun isNightlyBuild(): Boolean
 
     /**
      * Returns the build version generated by CMake (BUILD_VERSION).
      */
-    external fun getBuildVersion(): String
+    fun getBuildVersion(): String = backendCall(Backend.stub::NativeLibrary_getBuildVersion)
 
-    enum class CoreError {
-        ErrorSystemFiles,
-        ErrorSavestate,
-        ErrorUnknown
-    }
 
     /**
      *  playtime tracking
      */
-    external fun playTimeManagerInit()
-    external fun playTimeManagerStart()
-    external fun playTimeManagerStop()
-    external fun playTimeManagerGetPlayTime(programId: String): Long
-    external fun playTimeManagerGetCurrentTitleId(): Long
-    external fun playTimeManagerResetProgramPlayTime(programId: String)
-    external fun playTimeManagerSetPlayTime(programId: String, playTimeSeconds: Long)
-
-    var coreErrorAlertResult = false
-    val coreErrorAlertLock = Object()
-
-    private fun onCoreErrorImpl(title: String, message: String) {
-        val emulationActivity = sEmulationActivity.get()
-        if (emulationActivity == null) {
-            Log.error("[NativeLibrary] EmulationActivity not present")
-            return
-        }
-
-        val fragment = CoreErrorDialogFragment.newInstance(title, message)
-        fragment.show(emulationActivity.supportFragmentManager, "coreError")
+    fun playTimeManagerInit() {
+        backendCall(Backend.stub::NativeLibrary_playTimeManagerInit)
     }
 
-    /**
-     * Handles a core error.
-     *
-     * @return true: continue; false: abort
-     */
-    fun onCoreError(error: CoreError?, details: String): Boolean {
-        val emulationActivity = sEmulationActivity.get()
-        if (emulationActivity == null) {
-            Log.error("[NativeLibrary] EmulationActivity not present")
-            return false
-        }
-
-        val title: String
-        val message: String
-        when (error) {
-            CoreError.ErrorSystemFiles -> {
-                title = emulationActivity.getString(R.string.system_archive_not_found)
-                message = emulationActivity.getString(
-                    R.string.system_archive_not_found_message,
-                    details.ifEmpty { emulationActivity.getString(R.string.system_archive_general) }
-                )
-            }
-
-            CoreError.ErrorSavestate -> {
-                title = emulationActivity.getString(R.string.save_load_error)
-                message = details
-            }
-
-            CoreError.ErrorUnknown -> {
-                title = emulationActivity.getString(R.string.fatal_error)
-                message = emulationActivity.getString(R.string.fatal_error_message)
-            }
-
-            else -> {
-                return true
-            }
-        }
-
-        // Show the AlertDialog on the main thread.
-        emulationActivity.runOnUiThread { onCoreErrorImpl(title, message) }
-
-        // Wait for the lock to notify that it is complete.
-        synchronized(coreErrorAlertLock) { coreErrorAlertLock.wait() }
-
-        return coreErrorAlertResult
+    fun playTimeManagerStart() {
+        backendCall(Backend.stub::NativeLibrary_playTimeManagerStart)
     }
+
+    fun playTimeManagerStop() {
+        backendCall(Backend.stub::NativeLibrary_playTimeManagerStop)
+    }
+
+    fun playTimeManagerGetPlayTime(programId: String): Long = backendCall(Backend.stub::NativeLibrary_playTimeManagerGetPlayTime, programId)
+
+    fun playTimeManagerResetProgramPlayTime(programId: String) {
+        backendCall(Backend.stub::NativeLibrary_playTimeManagerResetProgramPlayTime, programId)
+    }
+
+    fun playTimeManagerSetPlayTime(programId: String, playTimeSeconds: Long) {
+        backendCall(Backend.stub::NativeLibrary_playTimeManagerSetPlayTime, programId, playTimeSeconds)
+    }
+
 
     @Keep
     @JvmStatic
@@ -393,8 +523,10 @@ object NativeLibrary {
         NetPlayManager.clearChat()
     }
 
-    external fun initJvm()
-    external fun initMultiplayer()
+    fun initMultiplayer() {
+        backendCall(Backend.stub::NativeLibrary_initMultiplayer)
+    }
+
 
     @Keep
     @JvmStatic
@@ -482,24 +614,28 @@ object NativeLibrary {
     /**
      * Logs the Yuzu version, Android version and, CPU.
      */
-    external fun logDeviceInfo()
+    fun logDeviceInfo() {
+        backendCall(Backend.stub::NativeLibrary_logDeviceInfo)
+    }
+
 
     /**
      * Submits inline keyboard text. Called on input for buttons that result text.
      * @param text Text to submit to the inline software keyboard implementation.
      */
-    external fun submitInlineKeyboardText(text: String?)
+    fun submitInlineKeyboardText(text: String?) {
+        backendCall(Backend.stub::NativeLibrary_submitInlineKeyboardText, text ?: "")
+    }
+
 
     /**
      * Submits inline keyboard input. Used to indicate keys pressed that are not text.
      * @param key_code Android Key Code associated with the keyboard input.
      */
-    external fun submitInlineKeyboardInput(key_code: Int)
+    fun submitInlineKeyboardInput(key_code: Int) {
+        backendCall(Backend.stub::NativeLibrary_submitInlineKeyboardInput, key_code)
+    }
 
-    /**
-     * Creates a generic user directory if it doesn't exist already
-     */
-    external fun initializeEmptyUserDirectory()
 
     /**
      * Gets the launch path for a given applet. It is the caller's responsibility to also
@@ -508,14 +644,18 @@ object NativeLibrary {
      * @param id The applet entry ID
      * @return The applet's launch path
      */
-    external fun getAppletLaunchPath(id: Long): String
+    fun getAppletLaunchPath(id: Long): String = backendCall(Backend.stub::NativeLibrary_getAppletLaunchPath, id)
+
 
     /**
      * Sets the system's current applet ID before launching.
      *
      * @param appletId One of the ids in the Service::AM::Applets::AppletId enum
      */
-    external fun setCurrentAppletId(appletId: Int)
+    fun setCurrentAppletId(appletId: Int) {
+        backendCall(Backend.stub::NativeLibrary_setCurrentAppletId, appletId)
+    }
+
 
     /**
      * Launch external URL when Web applet and opens browser
@@ -533,21 +673,26 @@ object NativeLibrary {
      *
      * @param cabinetMode One of the modes that corresponds to the enum in Service::NFP::CabinetMode
      */
-    external fun setCabinetMode(cabinetMode: Int)
+    fun setCabinetMode(cabinetMode: Int) {
+        backendCall(Backend.stub::NativeLibrary_setCabinetMode, cabinetMode)
+    }
+
 
     /**
      * Checks whether NAND contents are available and valid.
      *
      * @return 'true' if firmware is available
      */
-    external fun isFirmwareAvailable(): Boolean
+    fun isFirmwareAvailable(): Boolean = backendCall(Backend.stub::NativeLibrary_isFirmwareAvailable)
+
 
     /**
      * Gets the firmware version.
      *
      * @return Reported firmware version
      */
-    external fun firmwareVersion(): String
+    fun firmwareVersion(): String = backendCall(Backend.stub::NativeLibrary_firmwareVersion)
+
 
     /**
      * Check if a game requires firmware to be playable.
@@ -555,7 +700,8 @@ object NativeLibrary {
      * @param programId The game's Program ID.
      * @return Whether or not the game requires firmware to be playable.
      */
-    external fun gameRequiresFirmware(programId: String): Boolean
+    fun gameRequiresFirmware(programId: String): Boolean = backendCall(Backend.stub::NativeLibrary_gameRequiresFirmware, programId)
+
 
     /**
      * Installs keys from the specified path.
@@ -564,18 +710,21 @@ object NativeLibrary {
      * @param ext What extension the keys should have.
      * @return The result code.
      */
-    external fun installKeys(path: String, ext: String): Int
+    fun installKeys(path: String, ext: String): Int = backendCall(Backend.stub::NativeLibrary_installKeys, path, ext)
+
 
     /**
      * @return Whether this GPU can run the Lossless Scaling frame generation shaders,
      *         which are built against the Vulkan memory model.
      */
-    external fun supportsFrameGeneration(): Boolean
+    fun supportsFrameGeneration(): Boolean = backendCall(Backend.stub::NativeLibrary_supportsFrameGeneration)
+
 
     /**
      * @return Path the user-supplied Lossless Scaling library is expected at.
      */
-    external fun getLosslessDllPath(): String
+    fun getLosslessDllPath(): String = backendCall(Backend.stub::NativeLibrary_getLosslessDllPath)
+
 
     /**
      * Parses the installed Lossless Scaling library and checks that every shader the
@@ -583,7 +732,8 @@ object NativeLibrary {
      *
      * @return The result code, matching the losslessDllResults array.
      */
-    external fun validateLosslessDll(): Int
+    fun validateLosslessDll(): Int = backendCall(Backend.stub::NativeLibrary_validateLosslessDll)
+
 
     /**
      * Translates the frame generation shaders out of the installed Lossless Scaling library
@@ -591,14 +741,16 @@ object NativeLibrary {
      *
      * @return The result code, matching the losslessDllResults array.
      */
-    external fun prepareLosslessDll(): Int
+    fun prepareLosslessDll(): Int = backendCall(Backend.stub::NativeLibrary_prepareLosslessDll)
+
 
     /**
      * Deletes the installed Lossless Scaling library.
      *
      * @return Whether the library is gone after the call.
      */
-    external fun removeLosslessDll(): Boolean
+    fun removeLosslessDll(): Boolean = backendCall(Backend.stub::NativeLibrary_removeLosslessDll)
+
 
     /**
      * Checks the PatchManager for any addons that are available
@@ -607,19 +759,41 @@ object NativeLibrary {
      * @param programId String representation of a game's program ID
      * @return Array of available patches
      */
-    external fun getPatchesForFile(path: String, programId: String): Array<Patch>?
+    fun getPatchesForFile(path: String, programId: String): Array<Patch> {
+        val raw = backendCall(Backend.stub::NativeLibrary_getPatchesForFile, path, programId)
+        return Array(raw.size) { index ->
+            val entry = raw[index]
+            Patch(
+                entry.enabled,
+                entry.name,
+                entry.version,
+                entry.type.number,
+                entry.programId.toString(),
+                entry.titleId.toString(),
+                entry.numericVersion,
+                entry.source
+            )
+        }
+    }
+
 
     /**
      * Removes an update for a given [programId]
      * @param programId String representation of a game's program ID
      */
-    external fun removeUpdate(programId: String)
+    fun removeUpdate(programId: String) {
+        backendCall(Backend.stub::NativeLibrary_removeUpdate, programId)
+    }
+
 
     /**
      * Removes all DLC for a  [programId]
      * @param programId String representation of a game's program ID
      */
-    external fun removeDLC(programId: String)
+    fun removeDLC(programId: String) {
+        backendCall(Backend.stub::NativeLibrary_removeDLC, programId)
+    }
+
 
     /**
      * Removes a mod installed for a given [programId]
@@ -627,16 +801,22 @@ object NativeLibrary {
      * @param name The name of a mod as given by [getPatchesForFile]. This corresponds with the name
      * of the mod's directory in a game's load folder.
      */
-    external fun removeMod(programId: String, name: String)
+    fun removeMod(programId: String, name: String) {
+        backendCall(Backend.stub::NativeLibrary_removeMod, programId, name)
+    }
+
 
     /**
      * Verifies all installed content
      * @param callback UI callback for verification progress. Return true in the callback to cancel.
      * @return Array of content that failed verification. Successful if empty.
      */
-    external fun verifyInstalledContents(
+    fun verifyInstalledContents(
         callback: (max: Long, progress: Long) -> Boolean
-    ): Array<String>
+    ): Array<String> {
+        progressCallback = WeakReference(callback)
+        return backendCall(Backend.stub::NativeLibrary_verifyInstalledContents)
+    }
 
     /**
      * Verifies the contents of a game
@@ -644,10 +824,13 @@ object NativeLibrary {
      * @param callback UI callback for verification progress. Return true in the callback to cancel.
      * @return Int that is meant to be converted to a [GameVerificationResult]
      */
-    external fun verifyGameContents(
+    fun verifyGameContents(
         path: String,
         callback: (max: Long, progress: Long) -> Boolean
-    ): Int
+    ): Int {
+        progressCallback = WeakReference(callback)
+        return backendCall(Backend.stub::NativeLibrary_verifyGameContents, path)
+    }
 
     /**
      * Gets the save location for a specific game
@@ -655,7 +838,8 @@ object NativeLibrary {
      * @param programId String representation of a game's program ID
      * @return Save data path that may not exist yet
      */
-    external fun getSavePath(programId: String): String
+    fun getSavePath(programId: String): String = backendCall(Backend.stub::NativeLibrary_getSavePath, programId)
+
 
     /**
      * Gets the root save directory for the default profile as either
@@ -664,32 +848,43 @@ object NativeLibrary {
      * @param future If true, returns the /user/save/account/... directory
      * @return Save data path that may not exist yet
      */
-    external fun getDefaultProfileSaveDataRoot(future: Boolean): String
+    fun getDefaultProfileSaveDataRoot(future: Boolean): String = backendCall(Backend.stub::NativeLibrary_getDefaultProfileSaveDataRoot, future)
+
 
     /**
      * Adds a file to the manual filesystem provider in our EmulationSession instance
      * @param path Path to the file we're adding. Can be a string representation of a [Uri] or
      * a normal path
      */
-    external fun addFileToFilesystemProvider(path: String)
+    fun addFileToFilesystemProvider(path: String) {
+        backendCall(Backend.stub::NativeLibrary_addFileToFilesystemProvider, path)
+    }
+
 
     /**
      * Adds a game-folder file to the manual filesystem provider, respecting the internal gate for
      * game-folder external-content mounting.
      */
-    external fun addGameFolderFileToFilesystemProvider(path: String)
+    fun addGameFolderFileToFilesystemProvider(path: String) {
+        backendCall(Backend.stub::NativeLibrary_addGameFolderFileToFilesystemProvider, path)
+    }
+
 
     /**
      * Clears all files added to the manual filesystem provider in our EmulationSession instance
      */
-    external fun clearFilesystemProvider()
+    fun clearFilesystemProvider() {
+        backendCall(Backend.stub::NativeLibrary_clearFilesystemProvider)
+    }
+
 
     /**
      * Gets the current virtual amiibo state reported by the core.
      *
      * @return Native enum value for the current amiibo state.
      */
-    external fun getVirtualAmiiboState(): Int
+    fun getVirtualAmiiboState(): Int = backendCall(Backend.stub::NativeLibrary_getVirtualAmiiboState)
+
 
     /**
      * Loads amiibo data into the currently running emulation session.
@@ -697,34 +892,54 @@ object NativeLibrary {
      * @param data Raw amiibo file contents.
      * @return Native enum value representing the load result.
      */
-    external fun loadAmiibo(data: ByteArray): Int
+    fun loadAmiibo(data: ByteArray): Int = backendCall(Backend.stub::NativeLibrary_loadAmiibo, data)
+
 
     /**
      * Checks if all necessary keys are present for decryption
      */
-    external fun areKeysPresent(): Boolean
+    fun areKeysPresent(): Boolean = backendCall(Backend.stub::NativeLibrary_areKeysPresent)
+
 
     /**
      * Updates the device power state to global variables
      */
-    external fun updatePowerState(percentage: Int, isCharging: Boolean, hasBattery: Boolean)
+    fun updatePowerState(percentage: Int, isCharging: Boolean, hasBattery: Boolean) {
+        backendCall(Backend.stub::NativeLibrary_updatePowerState, percentage, isCharging, hasBattery)
+    }
+
 
     /**
      * Profile manager native calls
      */
-    external fun getAllUsers(): Array<String>?
-    external fun getUserUsername(uuid: String): String?
-    external fun getUserCount(): Long
-    external fun canCreateUser(): Boolean
-    external fun createUser(uuid: String, username: String): Boolean
-    external fun updateUserUsername(uuid: String, username: String): Boolean
-    external fun removeUser(uuid: String): Boolean
-    external fun getCurrentUser(): String?
-    external fun setCurrentUser(uuid: String): Boolean
-    external fun getUserImagePath(uuid: String): String?
-    external fun saveUserImage(uuid: String, imagePath: String): Boolean
-    external fun reloadProfiles()
-    external fun getFirmwareAvatarCount(): Int
-    external fun getFirmwareAvatarImage(index: Int): ByteArray?
-    external fun getDefaultAccountBackupJpeg(): ByteArray
+    fun getAllUsers(): Array<String>? = backendCall(Backend.stub::NativeLibrary_getAllUsers)
+
+    fun getUserUsername(uuid: String): String? = backendCall(Backend.stub::NativeLibrary_getUserUsername, uuid)
+
+    fun canCreateUser(): Boolean = backendCall(Backend.stub::NativeLibrary_canCreateUser)
+
+    fun createUser(uuid: String, username: String): Boolean = backendCall(Backend.stub::NativeLibrary_createUser, uuid, username)
+
+    fun updateUserUsername(uuid: String, username: String): Boolean = backendCall(Backend.stub::NativeLibrary_updateUserUsername, uuid, username)
+
+    fun removeUser(uuid: String): Boolean = backendCall(Backend.stub::NativeLibrary_removeUser, uuid)
+
+    fun getCurrentUser(): String? = backendCall(Backend.stub::NativeLibrary_getCurrentUser)
+
+    fun setCurrentUser(uuid: String): Boolean = backendCall(Backend.stub::NativeLibrary_setCurrentUser, uuid)
+
+    fun getUserImagePath(uuid: String): String? = backendCall(Backend.stub::NativeLibrary_getUserImagePath, uuid)
+
+    fun saveUserImage(uuid: String, imagePath: String): Boolean = backendCall(Backend.stub::NativeLibrary_saveUserImage, uuid, imagePath)
+
+    fun reloadProfiles() {
+        backendCall(Backend.stub::NativeLibrary_reloadProfiles)
+    }
+
+    fun getFirmwareAvatarCount(): Int = backendCall(Backend.stub::NativeLibrary_getFirmwareAvatarCount)
+
+    fun getFirmwareAvatarImage(index: Int): ByteArray? = backendCall(Backend.stub::NativeLibrary_getFirmwareAvatarImage, index)
+
+    fun getDefaultAccountBackupJpeg(): ByteArray = backendCall(Backend.stub::NativeLibrary_getDefaultAccountBackupJpeg)
+
 }

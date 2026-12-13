@@ -90,6 +90,9 @@ Settings::ControllerType EmulatedController::MapNPadToSettingsType(NpadStyleInde
 void EmulatedController::ReloadFromSettings() {
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
+    LOG_DEBUG(Service_HID, "ReloadFromSettings npad_id={} player_index={} A='{}' LStick='{}'", static_cast<int>(npad_id_type),
+              player_index, std::string(player.buttons[Settings::NativeButton::A]),
+              std::string(player.analogs[Settings::NativeAnalog::LStick]));
 
     for (std::size_t index = 0; index < player.buttons.size(); ++index) {
         button_params[index] = Common::ParamPackage(player.buttons[index]);
@@ -427,6 +430,7 @@ void EmulatedController::ReloadInput() {
         motion.rotation = emulated_motion.GetRotations();
         motion.euler = emulated_motion.GetEulerAngles();
         motion.orientation = emulated_motion.GetOrientation();
+        motion.delta_time = 5'000'000;
         motion.is_at_rest = !emulated_motion.IsMoving(motion_sensitivity);
     }
 
@@ -761,6 +765,8 @@ void EmulatedController::StartMotionCalibration() {
 }
 
 void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback, std::size_t index, Common::UUID uuid) {
+    LOG_DEBUG(Service_HID, "SetButton npad_id={} index={} value={}", static_cast<int>(npad_id_type), index,
+              TransformToButton(callback).value);
     if (index >= controller.button_values.size()) {
         return;
     }
@@ -1057,6 +1063,13 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
     motion.rotation = emulated.GetRotations();
     motion.euler = emulated.GetEulerAngles();
     motion.orientation = emulated.GetOrientation();
+#ifdef __ANDROID__
+    // InputCommon reports microseconds; SixAxisSensorState uses nanoseconds.
+    motion.delta_time = raw_status.delta_timestamp == 0
+                            ? 5'000'000
+                            : std::clamp<u64>(raw_status.delta_timestamp, 1'000, 100'000) *
+                                  1000;
+#endif
     motion.is_at_rest = !emulated.IsMoving(motion_sensitivity);
 }
 
@@ -1289,10 +1302,18 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         .type = type,
     };
 
-    // Send vibrations to Android's input overlay
-    output_devices[4]->SetVibration(status);
-
-    return output_devices[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+    // Prefer the player's own output device. Only fall back to the Android
+    // overlay path when that device cannot vibrate; this avoids sending the
+    // same rumble twice when a physical controller is assigned.
+    const auto result = output_devices[index]->SetVibration(status);
+    if (result == Common::Input::DriverResult::Success) {
+        return true;
+    }
+    if (output_devices[4] &&
+        output_devices[4]->SetVibration(status) == Common::Input::DriverResult::Success) {
+        return true;
+    }
+    return false;
 }
 
 VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_index) const {

@@ -33,8 +33,8 @@ void AndroidConfig::SaveAllValues() {
 }
 
 void AndroidConfig::ReadAndroidValues() {
-    ReadAndroidUIValues();
     if (global) {
+        ReadAndroidUIValues();
         ReadUIValues();
         BeginGroup(Settings::TranslateCategory(Settings::Category::DataStorage));
         Settings::values.ext_content_from_game_dirs = ReadBooleanSetting(
@@ -132,17 +132,17 @@ void AndroidConfig::ReadOverlayValues() {
         AndroidSettings::OverlayControlData control_data;
         control_data.id = ReadStringSetting(std::string("id"));
         control_data.enabled = ReadBooleanSetting(std::string("enabled"));
-        control_data.landscape_position.first =
+        control_data.landscape_position_x =
             ReadDoubleSetting(std::string("landscape\\x_position"));
-        control_data.landscape_position.second =
+        control_data.landscape_position_y =
             ReadDoubleSetting(std::string("landscape\\y_position"));
-        control_data.portrait_position.first =
+        control_data.portrait_position_x =
             ReadDoubleSetting(std::string("portrait\\x_position"));
-        control_data.portrait_position.second =
+        control_data.portrait_position_y =
             ReadDoubleSetting(std::string("portrait\\y_position"));
-        control_data.foldable_position.first =
+        control_data.foldable_position_x =
             ReadDoubleSetting(std::string("foldable\\x_position"));
-        control_data.foldable_position.second =
+        control_data.foldable_position_y =
             ReadDoubleSetting(std::string("foldable\\y_position"));
         control_data.individual_scale = static_cast<float>(ReadDoubleSetting(std::string("individual_scale")));
         AndroidSettings::values.overlay_control_data.push_back(control_data);
@@ -170,9 +170,14 @@ void AndroidConfig::ReadAndroidPlayerValues(std::size_t player_index) {
         }
     }
 
-    // Android doesn't have default options for controllers. We have the input overlay for that.
+    // The input overlay feeds the virtual gamepad driver directly, so every button and stick
+    // defaults to that driver's identifier for this player index.
+    const auto virtual_pad_default = [this, player_index](const std::string& extra) {
+        return std::string("engine:virtual_gamepad,guid:00000000000000000000000000000000,port:") +
+               ToString(player_index) + ",pad:0," + extra;
+    };
     for (int i = 0; i < Settings::NativeButton::NumButtons; ++i) {
-        const std::string default_param;
+        const std::string default_param = virtual_pad_default("button:" + ToString(i));
         auto& player_buttons = player.buttons[i];
 
         player_buttons = ReadStringSetting(
@@ -182,7 +187,8 @@ void AndroidConfig::ReadAndroidPlayerValues(std::size_t player_index) {
         }
     }
     for (int i = 0; i < Settings::NativeAnalog::NumAnalogs; ++i) {
-        const std::string default_param;
+        const std::string default_param = virtual_pad_default(
+            std::string("axis_x:") + ToString(i * 2) + ",axis_y:" + ToString(i * 2 + 1));
         auto& player_analogs = player.analogs[i];
 
         player_analogs = ReadStringSetting(
@@ -223,8 +229,8 @@ void AndroidConfig::ReadAndroidControlValues() {
 }
 
 void AndroidConfig::SaveAndroidValues() {
-    SaveAndroidUIValues();
     if (global) {
+        SaveAndroidUIValues();
         SaveUIValues();
         SaveOverlayValues();
     }
@@ -314,17 +320,17 @@ void AndroidConfig::SaveOverlayValues() {
         WriteStringSetting(std::string("id"), control_data.id);
         WriteBooleanSetting(std::string("enabled"), control_data.enabled);
         WriteDoubleSetting(std::string("landscape\\x_position"),
-                           control_data.landscape_position.first);
+                           control_data.landscape_position_x);
         WriteDoubleSetting(std::string("landscape\\y_position"),
-                           control_data.landscape_position.second);
+                           control_data.landscape_position_y);
         WriteDoubleSetting(std::string("portrait\\x_position"),
-                           control_data.portrait_position.first);
+                           control_data.portrait_position_x);
         WriteDoubleSetting(std::string("portrait\\y_position"),
-                           control_data.portrait_position.second);
+                           control_data.portrait_position_y);
         WriteDoubleSetting(std::string("foldable\\x_position"),
-                           control_data.foldable_position.first);
+                           control_data.foldable_position_x);
         WriteDoubleSetting(std::string("foldable\\y_position"),
-                           control_data.foldable_position.second);
+                           control_data.foldable_position_y);
         WriteDoubleSetting(std::string("individual_scale"), static_cast<double>(control_data.individual_scale));
     }
     EndArray();

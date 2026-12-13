@@ -1,0 +1,2157 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Single source of truth for the multiprocess Android IPC layer.
+// Edit methods/messages here, then regenerate all bindings with:
+//   ./gradlew :app:generateIpcApi
+// The build consumes this file directly: Gradle runs protoc for the Java lite
+// classes and emits a descriptor set (generateProto), buildSrc's
+// EdenIpcProtoGenTask turns that descriptor set into the C++ binder/dispatch
+// and the Kotlin client/dispatcher, and CMake runs protoc for the C++
+// protobuf sources (eden_ipc.pb.cc).
+
+syntax = "proto3";
+
+package eden.ipc;
+
+option java_package = "org.yuzu.yuzu_emu.ipc";
+option java_multiple_files = true;
+option optimize_for = LITE_RUNTIME;
+
+enum ControllerType {
+  ProController = 0;
+  DualJoyconDetached = 1;
+  LeftJoycon = 2;
+  RightJoycon = 3;
+  Handheld = 4;
+  GameCube = 5;
+  Pokeball = 6;
+  NES = 7;
+  SNES = 8;
+  N64 = 9;
+  SegaGenesis = 10;
+}
+
+enum PatchType {
+  Update = 0;
+  DLC = 1;
+  Mod = 2;
+}
+
+enum NativeButton {
+  A = 0;
+  B = 1;
+  X = 2;
+  Y = 3;
+  LStick = 4;
+  RStick = 5;
+  L = 6;
+  R = 7;
+  ZL = 8;
+  ZR = 9;
+  Plus = 10;
+  Minus = 11;
+  DLeft = 12;
+  DUp = 13;
+  DRight = 14;
+  DDown = 15;
+  SLLeft = 16;
+  SRLeft = 17;
+  Home = 18;
+  Screenshot = 19;
+  SLRight = 20;
+  SRRight = 21;
+  NumButtons = 22;
+}
+
+enum NativeAnalog {
+  ANALOG_LStick = 0;
+  ANALOG_RStick = 1;
+  ANALOG_NumAnalogs = 2;
+}
+
+enum NativeTrigger {
+  LTrigger = 0;
+  RTrigger = 1;
+  NumTriggers = 2;
+}
+
+enum DirectoryType {
+  GAME = 0;
+  EXTERNAL_CONTENT = 1;
+}
+
+enum KeyCode {
+  AXIS_X = 0;
+  AXIS_Y = 1;
+  AXIS_Z = 11;
+  AXIS_RX = 12;
+  AXIS_RY = 13;
+  AXIS_RZ = 14;
+  AXIS_HAT_X = 15;
+  AXIS_HAT_Y = 16;
+  AXIS_LTRIGGER = 17;
+  AXIS_RTRIGGER = 18;
+  KEYCODE_DPAD_UP = 19;
+  KEYCODE_DPAD_DOWN = 20;
+  KEYCODE_DPAD_LEFT = 21;
+  KEYCODE_DPAD_RIGHT = 22;
+  KEYCODE_BUTTON_A = 96;
+  KEYCODE_BUTTON_B = 97;
+  KEYCODE_BUTTON_X = 99;
+  KEYCODE_BUTTON_Y = 100;
+  KEYCODE_BUTTON_L1 = 102;
+  KEYCODE_BUTTON_R1 = 103;
+  KEYCODE_BUTTON_L2 = 104;
+  KEYCODE_BUTTON_R2 = 105;
+  KEYCODE_BUTTON_THUMBL = 106;
+  KEYCODE_BUTTON_THUMBR = 107;
+  KEYCODE_BUTTON_START = 108;
+  KEYCODE_BUTTON_SELECT = 109;
+}
+
+enum SwkbdResult {
+  Ok = 0;
+  Cancel = 1;
+}
+
+message GameDir {
+  string path = 1;
+  bool deep_scan = 2;
+  DirectoryType type = 3;
+}
+
+message PlayerInput {
+  bool connected = 1;
+  ControllerType controller_type = 2;
+  repeated string buttons = 3;
+  repeated string analogs = 4;
+  repeated string motions = 5;
+  bool vibration_enabled = 6;
+  int32 vibration_strength = 7;
+  int32 body_color_left = 8;
+  int32 body_color_right = 9;
+  int32 button_color_left = 10;
+  int32 button_color_right = 11;
+  string profile_name = 12;
+  bool use_system_vibrator = 13;
+}
+
+message OverlayControlData {
+  string id = 1;
+  bool enabled = 2;
+  double landscape_position_x = 3;
+  double landscape_position_y = 4;
+  double portrait_position_x = 5;
+  double portrait_position_y = 6;
+  double foldable_position_x = 7;
+  double foldable_position_y = 8;
+  float individual_scale = 9;
+}
+
+message Patch {
+  bool enabled = 1;
+  string name = 2;
+  string version = 3;
+  PatchType type = 4;
+  int64 program_id = 5;
+  int64 title_id = 6;
+  int64 numeric_version = 7;
+  int32 source = 8;
+}
+
+message KeyboardConfig {
+  string ok_text = 1;
+  string header_text = 2;
+  string sub_text = 3;
+  string guide_text = 4;
+  string initial_text = 5;
+  int32 left_optional_symbol_key = 6;
+  int32 right_optional_symbol_key = 7;
+  int32 max_text_length = 8;
+  int32 min_text_length = 9;
+  int32 initial_cursor_position = 10;
+  int32 type = 11;
+  int32 password_mode = 12;
+  int32 text_draw_type = 13;
+  int32 key_disable_flags = 14;
+  bool use_blur_background = 15;
+  bool enable_backspace_button = 16;
+  bool enable_return_button = 17;
+  bool disable_cancel_button = 18;
+}
+
+message KeyboardData {
+  string text = 1;
+  int32 result = 2;
+}
+
+enum BackendMethod {
+  None = 0;
+  GameMetadata_getIsValid = 1;
+  GameMetadata_getTitle = 2;
+  GameMetadata_getProgramId = 3;
+  GameMetadata_getDeveloper = 4;
+  GameMetadata_getVersion = 5;
+  GameMetadata_getIcon = 6;
+  GameMetadata_getBanner = 7;
+  GameMetadata_getLogo = 8;
+  GameMetadata_getIsHomebrew = 9;
+  GameMetadata_resetMetadata = 10;
+  NativeLibrary_surfaceChanged = 11;
+  NativeLibrary_surfaceDestroyed = 12;
+  NativeLibrary_setAppDirectory = 13;
+  NativeLibrary_installFileToNand = 14;
+  NativeLibrary_doesUpdateMatchProgram = 15;
+  NativeLibrary_initializeGpuDriver = 16;
+  GpuDriverHelper_supportsCustomDriverLoading = 17;
+  GpuDriverHelper_getSystemDriverInfo = 18;
+  GpuDriverHelper_getGpuModel = 19;
+  NativeLibrary_reloadKeys = 20;
+  NativeLibrary_unpauseEmulation = 21;
+  NativeLibrary_pauseEmulation = 22;
+  NativeLibrary_stopEmulation = 23;
+  NativeLibrary_isRunning = 24;
+  NativeLibrary_isPaused = 25;
+  NativeLibrary_getRuntimeCheats = 26;
+  NativeLibrary_setRuntimeCheatEnabled = 27;
+  NativeLibrary_getAppletCaptureBuffer = 28;
+  NativeLibrary_getAppletCaptureWidth = 29;
+  NativeLibrary_getAppletCaptureHeight = 30;
+  NativeLibrary_initializeSystem = 31;
+  NativeLibrary_getPerfStats = 32;
+  NativeLibrary_getShadersBuilding = 33;
+  NativeLibrary_getCpuBackend = 34;
+  NativeLibrary_getGpuDriver = 35;
+  NativeLibrary_getCpuSummary = 36;
+  NativeLibrary_getVulkanDriverVersion = 37;
+  NativeLibrary_getVulkanApiVersion = 38;
+  NativeLibrary_supportsFrameGeneration = 39;
+  NativeLibrary_getGpuModel = 40;
+  NativeLibrary_applySettings = 41;
+  NativeLibrary_logSettings = 42;
+  NativeLibrary_refreshThreadPolicies = 43;
+  NativeLibrary_initializePresent = 44;
+
+
+  NativeLibrary_run = 50;
+  NativeLibrary_logDeviceInfo = 51;
+  NativeLibrary_submitInlineKeyboardText = 52;
+  NativeLibrary_submitInlineKeyboardInput = 53;
+  NativeLibrary_playTimeManagerInit = 55;
+  NativeLibrary_playTimeManagerStart = 56;
+  NativeLibrary_playTimeManagerStop = 57;
+  NativeLibrary_playTimeManagerGetPlayTime = 58;
+  NativeLibrary_playTimeManagerResetProgramPlayTime = 60;
+  NativeLibrary_playTimeManagerSetPlayTime = 61;
+  NativeLibrary_getAppletLaunchPath = 62;
+  NativeLibrary_setCurrentAppletId = 63;
+  NativeLibrary_setCabinetMode = 64;
+  NativeLibrary_isFirmwareAvailable = 65;
+  NativeLibrary_firmwareVersion = 66;
+  NativeLibrary_gameRequiresFirmware = 67;
+  NativeLibrary_installKeys = 68;
+  NativeLibrary_getLosslessDllPath = 69;
+  NativeLibrary_validateLosslessDll = 70;
+  NativeLibrary_prepareLosslessDll = 71;
+  NativeLibrary_removeLosslessDll = 72;
+  NativeLibrary_getPatchesForFile = 73;
+  NativeLibrary_removeUpdate = 74;
+  NativeLibrary_removeDLC = 75;
+  NativeLibrary_removeMod = 76;
+  NativeLibrary_verifyInstalledContents = 77;
+  NativeLibrary_verifyGameContents = 78;
+  NativeLibrary_getSavePath = 79;
+  NativeLibrary_getDefaultProfileSaveDataRoot = 80;
+  NativeLibrary_addFileToFilesystemProvider = 81;
+  NativeLibrary_addGameFolderFileToFilesystemProvider = 82;
+  NativeLibrary_clearFilesystemProvider = 83;
+  NativeLibrary_areKeysPresent = 84;
+  NativeLibrary_getVirtualAmiiboState = 85;
+  NativeLibrary_loadAmiibo = 86;
+  NativeLibrary_initMultiplayer = 88;
+  NetPlayManager_netPlayGetPublicRooms = 89;
+  NetPlayManager_netPlayCreateRoom = 90;
+  NetPlayManager_netPlayJoinRoom = 91;
+  NetPlayManager_netPlayRoomInfo = 92;
+  NetPlayManager_netPlayIsJoined = 93;
+  NetPlayManager_netPlaySendMessage = 95;
+  NetPlayManager_netPlayKickUser = 96;
+  NetPlayManager_netPlayLeaveRoom = 97;
+  NetPlayManager_netPlayIsModerator = 98;
+  NetPlayManager_netPlayGetBanList = 99;
+  NetPlayManager_netPlayBanUser = 100;
+  NetPlayManager_netPlayUnbanUser = 101;
+  NativeLibrary_updatePowerState = 102;
+  NativeLibrary_isUpdateCheckerEnabled = 103;
+  NativeLibrary_checkForUpdate = 105;
+  NativeLibrary_getBuildVersion = 106;
+  NativeLibrary_getAllUsers = 107;
+  NativeLibrary_getUserUsername = 108;
+  NativeLibrary_canCreateUser = 110;
+  NativeLibrary_createUser = 111;
+  NativeLibrary_updateUserUsername = 112;
+  NativeLibrary_removeUser = 113;
+  NativeLibrary_getCurrentUser = 114;
+  NativeLibrary_setCurrentUser = 115;
+  NativeLibrary_getUserImagePath = 116;
+  NativeLibrary_saveUserImage = 117;
+  NativeLibrary_reloadProfiles = 118;
+  NativeLibrary_getFirmwareAvatarCount = 119;
+  NativeLibrary_getFirmwareAvatarImage = 120;
+  NativeLibrary_getDefaultAccountBackupJpeg = 121;
+  NativeConfig_initializeGlobalConfig = 122;
+  NativeConfig_unloadGlobalConfig = 123;
+  NativeConfig_reloadGlobalConfig = 124;
+  NativeConfig_saveGlobalConfig = 125;
+  NativeConfig_initializePerGameConfig = 126;
+  NativeConfig_isPerGameConfigLoaded = 127;
+  NativeConfig_savePerGameConfig = 128;
+  NativeConfig_unloadPerGameConfig = 129;
+  NativeConfig_getBoolean = 130;
+  NativeConfig_setBoolean = 131;
+  NativeConfig_getByte = 132;
+  NativeConfig_setByte = 133;
+  NativeConfig_getShort = 134;
+  NativeConfig_setShort = 135;
+  NativeConfig_getUnsignedShort = 136;
+  NativeConfig_setUnsignedShort = 137;
+  NativeConfig_getInt = 138;
+  NativeConfig_setInt = 139;
+  NativeConfig_getFloat = 140;
+  NativeConfig_setFloat = 141;
+  NativeConfig_getLong = 142;
+  NativeConfig_setLong = 143;
+  NativeConfig_getString = 144;
+  NativeConfig_setString = 145;
+  NativeConfig_getIsRuntimeModifiable = 146;
+  NativeConfig_getPairedSettingKey = 147;
+  NativeConfig_getIsSwitchable = 148;
+  NativeConfig_usingGlobal = 149;
+  NativeConfig_setGlobal = 150;
+  NativeConfig_getIsSaveable = 151;
+  NativeConfig_getDefaultToString = 152;
+  NativeConfig_getGameDirs = 153;
+  NativeConfig_setGameDirs = 154;
+  NativeConfig_addGameDir = 155;
+  NativeConfig_setDisabledAddons = 157;
+  NativeConfig_getOverlayControlData = 158;
+  NativeConfig_setOverlayControlData = 159;
+  NativeConfig_getInputSettings = 160;
+  NativeConfig_setInputSettings = 161;
+  NativeConfig_saveControlPlayerValues = 162;
+  NativeConfig_getSaveDir = 163;
+  NativeConfig_getDefaultSaveDir = 164;
+  NativeConfig_setSaveDir = 165;
+  NativeConfig_getNandDir = 166;
+  NativeConfig_setNandDir = 167;
+  NativeConfig_getSdmcDir = 168;
+  NativeConfig_setSdmcDir = 169;
+  NativeConfig_getExternalContentDirs = 170;
+  NativeConfig_setExternalContentDirs = 171;
+  NativeFreedrenoConfig_setFreedrenoBasePath = 172;
+  NativeFreedrenoConfig_initializeFreedrenoConfig = 173;
+  NativeFreedrenoConfig_saveFreedrenoConfig = 174;
+  NativeFreedrenoConfig_reloadFreedrenoConfig = 175;
+  NativeFreedrenoConfig_setFreedrenoEnv = 176;
+  NativeFreedrenoConfig_getFreedrenoEnv = 177;
+  NativeFreedrenoConfig_getFreedrenoEnvNames = 179;
+  NativeFreedrenoConfig_clearFreedrenoEnv = 180;
+  NativeFreedrenoConfig_clearAllFreedrenoEnv = 181;
+  NativeFreedrenoConfig_loadPerGameConfig = 184;
+  NativeFreedrenoConfig_loadPerGameConfigWithGlobalFallback = 185;
+  NativeFreedrenoConfig_savePerGameConfig = 186;
+  NativeInput_onGamePadButtonEvent = 190;
+  NativeInput_onGamePadAxisEvent = 191;
+  NativeInput_onReadNfcTag = 193;
+  NativeInput_onRemoveNfcTag = 194;
+  NativeInput_onTouchPressed = 195;
+  NativeInput_onTouchMoved = 196;
+  NativeInput_onTouchReleased = 197;
+  NativeInput_onOverlayButtonEventImpl = 198;
+  NativeInput_onOverlayJoystickEventImpl = 199;
+  NativeInput_onDeviceMotionEvent = 200;
+  NativeInput_reloadInputDevices = 201;
+  NativeInput_getInputDevices = 203;
+  NativeInput_loadInputProfiles = 204;
+  NativeInput_getInputProfileNames = 205;
+  NativeInput_isProfileNameValid = 206;
+  NativeInput_createProfile = 207;
+  NativeInput_deleteProfile = 208;
+  NativeInput_loadProfile = 209;
+  NativeInput_saveProfile = 210;
+  NativeInput_loadPerGameConfiguration = 211;
+  NativeInput_beginMapping = 212;
+  NativeInput_getNextInput = 213;
+  NativeInput_stopMapping = 214;
+  NativeInput_updateMappingsWithDefaultImpl = 215;
+  NativeInput_getButtonParamImpl = 216;
+  NativeInput_setButtonParamImpl = 217;
+  NativeInput_getStickParamImpl = 218;
+  NativeInput_setStickParamImpl = 219;
+  NativeInput_getButtonNameImpl = 220;
+  NativeInput_getSupportedStyleTagsImpl = 221;
+  NativeInput_getStyleIndexImpl = 222;
+  NativeInput_setStyleIndexImpl = 223;
+  NativeInput_isControllerImpl = 224;
+  NativeInput_getIsConnected = 225;
+  NativeInput_connectControllersImpl = 226;
+  NativeInput_resetControllerMappings = 227;
+  Log_debug = 228;
+  Log_warning = 229;
+  Log_info = 230;
+  Log_error = 231;
+  NativePostProcessing_getCatalogJson = 233;
+  NativePostProcessing_getChainJson = 234;
+  NativePostProcessing_append = 235;
+  NativePostProcessing_replace = 236;
+  NativePostProcessing_remove = 237;
+  NativePostProcessing_move = 238;
+  NativePostProcessing_resetValues = 239;
+  NativePostProcessing_getValue = 240;
+  NativePostProcessing_hasValue = 241;
+  NativePostProcessing_setValue = 242;
+  NativePostProcessing_store = 243;
+  NativePostProcessing_reload = 244;
+  NativePostProcessing_clearChain = 245;
+  NativePostProcessing_getShaderDirectory = 246;
+  NativePostProcessing_getPresetsJson = 247;
+  NativePostProcessing_getActivePreset = 248;
+  NativePostProcessing_isPresetModified = 249;
+  NativePostProcessing_applyPreset = 250;
+  NativePostProcessing_savePreset = 251;
+  NativePostProcessing_deletePreset = 252;
+  NativePostProcessing_clearPreset = 253;
+  NativePostProcessing_isEnabled = 254;
+  NativePostProcessing_setEnabled = 255;
+  // eden has no Kotlin-side syncFileDescriptor hook of its own; this is the
+  // frontend half of openContentUri: the app sends the opened descriptor over
+  // the bootstrap channel and then asks the backend to store it at fd_addr.
+  NativeLibrary_syncFileDescriptor = 257;
+}
+
+message NativeLibrary_syncFileDescriptorRequest {
+  int64 fd_addr = 1;
+}
+message NativeLibrary_syncFileDescriptorReply {
+}
+
+message GameMetadata_getIsValidRequest {
+  string path = 1;
+}
+message GameMetadata_getIsValidReply {
+  bool value = 1;
+}
+
+message GameMetadata_getTitleRequest {
+  string path = 1;
+}
+message GameMetadata_getTitleReply {
+  string value = 1;
+}
+
+message GameMetadata_getProgramIdRequest {
+  string path = 1;
+}
+message GameMetadata_getProgramIdReply {
+  string value = 1;
+}
+
+message GameMetadata_getDeveloperRequest {
+  string path = 1;
+}
+message GameMetadata_getDeveloperReply {
+  string value = 1;
+}
+
+message GameMetadata_getVersionRequest {
+  string path = 1;
+  bool reload = 2;
+}
+message GameMetadata_getVersionReply {
+  string value = 1;
+}
+
+message GameMetadata_getIconRequest {
+  string path = 1;
+}
+message GameMetadata_getIconReply {
+  bytes value = 1;
+}
+
+message GameMetadata_getBannerRequest {
+  string jpath = 1;
+}
+message GameMetadata_getBannerReply {
+  bytes value = 1;
+}
+
+message GameMetadata_getLogoRequest {
+  string jpath = 1;
+}
+message GameMetadata_getLogoReply {
+  bytes value = 1;
+}
+
+message GameMetadata_getIsHomebrewRequest {
+  string path = 1;
+}
+message GameMetadata_getIsHomebrewReply {
+  bool value = 1;
+}
+
+message GameMetadata_resetMetadataRequest {
+}
+message GameMetadata_resetMetadataReply {
+}
+
+message NativeLibrary_surfaceChangedRequest {
+  int32 width = 1;
+  int32 height = 2;
+  // Surface metadata is packaged because the Surface object itself cannot cross
+  // the process boundary. width/height are the actual Surface extent, not the
+  // display metrics.
+  int32 format = 3;
+  int32 rotation = 4;
+  bool valid = 5;
+  // Frontend-generated opaque identity for this Surface. Never a pointer or a
+  // Java object reference; the backend must not dereference it.
+  int64 surface_id = 6;
+}
+message NativeLibrary_surfaceChangedReply {
+}
+
+message NativeLibrary_surfaceDestroyedRequest {
+}
+message NativeLibrary_surfaceDestroyedReply {
+}
+
+message NativeLibrary_setAppDirectoryRequest {
+  string directory = 1;
+}
+message NativeLibrary_setAppDirectoryReply {
+}
+
+message NativeLibrary_installFileToNandRequest {
+  string filename = 1;
+}
+message NativeLibrary_installFileToNandReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_doesUpdateMatchProgramRequest {
+  string programId = 1;
+  string updatePath = 2;
+}
+message NativeLibrary_doesUpdateMatchProgramReply {
+  bool value = 1;
+}
+
+message NativeLibrary_initializeGpuDriverRequest {
+  string hookLibDir = 1;
+  string customDriverDir = 2;
+  string customDriverName = 3;
+  string fileRedirectDir = 4;
+}
+message NativeLibrary_initializeGpuDriverReply {
+}
+
+message NativeLibrary_initializePresentRequest {
+}
+message NativeLibrary_initializePresentReply {
+}
+
+message GpuDriverHelper_supportsCustomDriverLoadingRequest {
+}
+message GpuDriverHelper_supportsCustomDriverLoadingReply {
+  bool value = 1;
+}
+
+message GpuDriverHelper_getSystemDriverInfoRequest {
+  string hookLibPath = 1;
+}
+message GpuDriverHelper_getSystemDriverInfoReply {
+  repeated string value = 1;
+}
+
+message GpuDriverHelper_getGpuModelRequest {
+  string hookLibPath = 1;
+}
+message GpuDriverHelper_getGpuModelReply {
+  string value = 1;
+}
+
+message NativeLibrary_reloadKeysRequest {
+}
+message NativeLibrary_reloadKeysReply {
+  bool value = 1;
+}
+
+message NativeLibrary_unpauseEmulationRequest {
+}
+message NativeLibrary_unpauseEmulationReply {
+}
+
+message NativeLibrary_pauseEmulationRequest {
+}
+message NativeLibrary_pauseEmulationReply {
+}
+
+message NativeLibrary_stopEmulationRequest {
+}
+message NativeLibrary_stopEmulationReply {
+}
+
+message NativeLibrary_isRunningRequest {
+}
+message NativeLibrary_isRunningReply {
+  bool value = 1;
+}
+
+message NativeLibrary_isPausedRequest {
+}
+message NativeLibrary_isPausedReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getRuntimeCheatsRequest {
+}
+message NativeLibrary_getRuntimeCheatsReply {
+  bytes value = 1;
+}
+
+message NativeLibrary_setRuntimeCheatEnabledRequest {
+  int32 id = 1;
+  bool enabled = 2;
+}
+message NativeLibrary_setRuntimeCheatEnabledReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getAppletCaptureBufferRequest {
+}
+message NativeLibrary_getAppletCaptureBufferReply {
+  bytes value = 1;
+}
+
+message NativeLibrary_getAppletCaptureWidthRequest {
+}
+message NativeLibrary_getAppletCaptureWidthReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_getAppletCaptureHeightRequest {
+}
+message NativeLibrary_getAppletCaptureHeightReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_initializeSystemRequest {
+  bool reload = 1;
+}
+message NativeLibrary_initializeSystemReply {
+}
+
+message NativeLibrary_getPerfStatsRequest {
+}
+message NativeLibrary_getPerfStatsReply {
+  repeated double value = 1;
+}
+
+message NativeLibrary_getShadersBuildingRequest {
+}
+message NativeLibrary_getShadersBuildingReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_getCpuBackendRequest {
+}
+message NativeLibrary_getCpuBackendReply {
+  string value = 1;
+}
+
+message NativeLibrary_getGpuDriverRequest {
+}
+message NativeLibrary_getGpuDriverReply {
+  string value = 1;
+}
+
+message NativeLibrary_getCpuSummaryRequest {
+}
+message NativeLibrary_getCpuSummaryReply {
+  string value = 1;
+}
+
+message NativeLibrary_getVulkanDriverVersionRequest {
+}
+message NativeLibrary_getVulkanDriverVersionReply {
+  string value = 1;
+}
+
+message NativeLibrary_getVulkanApiVersionRequest {
+}
+message NativeLibrary_getVulkanApiVersionReply {
+  string value = 1;
+}
+
+message NativeLibrary_supportsFrameGenerationRequest {
+}
+message NativeLibrary_supportsFrameGenerationReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getGpuModelRequest {
+}
+message NativeLibrary_getGpuModelReply {
+  string value = 1;
+}
+
+message NativeLibrary_applySettingsRequest {
+}
+message NativeLibrary_applySettingsReply {
+}
+
+message NativeLibrary_logSettingsRequest {
+}
+message NativeLibrary_logSettingsReply {
+}
+
+message NativeLibrary_refreshThreadPoliciesRequest {
+}
+message NativeLibrary_refreshThreadPoliciesReply {
+}
+
+
+
+message NativeLibrary_runRequest {
+  string path = 1;
+  int32 programIndex = 2;
+  bool frontendInitiated = 3;
+}
+message NativeLibrary_runReply {
+  int64 value = 1;
+}
+
+message NativeLibrary_logDeviceInfoRequest {
+}
+message NativeLibrary_logDeviceInfoReply {
+}
+
+message NativeLibrary_submitInlineKeyboardTextRequest {
+  string text = 1;
+}
+message NativeLibrary_submitInlineKeyboardTextReply {
+}
+
+message NativeLibrary_submitInlineKeyboardInputRequest {
+  int32 key_code = 1;
+}
+message NativeLibrary_submitInlineKeyboardInputReply {
+}
+
+message NativeLibrary_playTimeManagerInitRequest {
+}
+message NativeLibrary_playTimeManagerInitReply {
+}
+
+message NativeLibrary_playTimeManagerStartRequest {
+}
+message NativeLibrary_playTimeManagerStartReply {
+}
+
+message NativeLibrary_playTimeManagerStopRequest {
+}
+message NativeLibrary_playTimeManagerStopReply {
+}
+
+message NativeLibrary_playTimeManagerGetPlayTimeRequest {
+  string programId = 1;
+}
+message NativeLibrary_playTimeManagerGetPlayTimeReply {
+  int64 value = 1;
+}
+
+message NativeLibrary_playTimeManagerResetProgramPlayTimeRequest {
+  string programId = 1;
+}
+message NativeLibrary_playTimeManagerResetProgramPlayTimeReply {
+}
+
+message NativeLibrary_playTimeManagerSetPlayTimeRequest {
+  string programId = 1;
+  int64 playTimeSeconds = 2;
+}
+message NativeLibrary_playTimeManagerSetPlayTimeReply {
+}
+
+message NativeLibrary_getAppletLaunchPathRequest {
+  int64 id = 1;
+}
+message NativeLibrary_getAppletLaunchPathReply {
+  string value = 1;
+}
+
+message NativeLibrary_setCurrentAppletIdRequest {
+  int32 appletId = 1;
+}
+message NativeLibrary_setCurrentAppletIdReply {
+}
+
+message NativeLibrary_setCabinetModeRequest {
+  int32 cabinetMode = 1;
+}
+message NativeLibrary_setCabinetModeReply {
+}
+
+message NativeLibrary_isFirmwareAvailableRequest {
+}
+message NativeLibrary_isFirmwareAvailableReply {
+  bool value = 1;
+}
+
+message NativeLibrary_firmwareVersionRequest {
+}
+message NativeLibrary_firmwareVersionReply {
+  string value = 1;
+}
+
+message NativeLibrary_gameRequiresFirmwareRequest {
+  string programId = 1;
+}
+message NativeLibrary_gameRequiresFirmwareReply {
+  bool value = 1;
+}
+
+message NativeLibrary_installKeysRequest {
+  string path = 1;
+  string ext = 2;
+}
+message NativeLibrary_installKeysReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_getLosslessDllPathRequest {
+}
+message NativeLibrary_getLosslessDllPathReply {
+  string value = 1;
+}
+
+message NativeLibrary_validateLosslessDllRequest {
+}
+message NativeLibrary_validateLosslessDllReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_prepareLosslessDllRequest {
+}
+message NativeLibrary_prepareLosslessDllReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_removeLosslessDllRequest {
+}
+message NativeLibrary_removeLosslessDllReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getPatchesForFileRequest {
+  string path = 1;
+  string programId = 2;
+}
+message NativeLibrary_getPatchesForFileReply {
+  repeated Patch value = 1;
+}
+
+message NativeLibrary_removeUpdateRequest {
+  string programId = 1;
+}
+message NativeLibrary_removeUpdateReply {
+}
+
+message NativeLibrary_removeDLCRequest {
+  string programId = 1;
+}
+message NativeLibrary_removeDLCReply {
+}
+
+message NativeLibrary_removeModRequest {
+  string programId = 1;
+  string name = 2;
+}
+message NativeLibrary_removeModReply {
+}
+
+message NativeLibrary_verifyInstalledContentsRequest {
+}
+message NativeLibrary_verifyInstalledContentsReply {
+  repeated string value = 1;
+}
+
+message NativeLibrary_verifyGameContentsRequest {
+  string path = 1;
+}
+message NativeLibrary_verifyGameContentsReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_getSavePathRequest {
+  string programId = 1;
+}
+message NativeLibrary_getSavePathReply {
+  string value = 1;
+}
+
+message NativeLibrary_getDefaultProfileSaveDataRootRequest {
+  bool future = 1;
+}
+message NativeLibrary_getDefaultProfileSaveDataRootReply {
+  string value = 1;
+}
+
+message NativeLibrary_addFileToFilesystemProviderRequest {
+  string path = 1;
+}
+message NativeLibrary_addFileToFilesystemProviderReply {
+}
+
+message NativeLibrary_addGameFolderFileToFilesystemProviderRequest {
+  string path = 1;
+}
+message NativeLibrary_addGameFolderFileToFilesystemProviderReply {
+}
+
+message NativeLibrary_clearFilesystemProviderRequest {
+}
+message NativeLibrary_clearFilesystemProviderReply {
+}
+
+message NativeLibrary_areKeysPresentRequest {
+}
+message NativeLibrary_areKeysPresentReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getVirtualAmiiboStateRequest {
+}
+message NativeLibrary_getVirtualAmiiboStateReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_loadAmiiboRequest {
+  bytes data = 1;
+}
+message NativeLibrary_loadAmiiboReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_initMultiplayerRequest {
+}
+message NativeLibrary_initMultiplayerReply {
+}
+
+message NetPlayManager_netPlayGetPublicRoomsRequest {
+}
+message NetPlayManager_netPlayGetPublicRoomsReply {
+  repeated string value = 1;
+}
+
+message NetPlayManager_netPlayCreateRoomRequest {
+  string ipaddress = 1;
+  int32 port = 2;
+  string username = 3;
+  string preferredGameName = 4;
+  int64 preferredGameId = 5;
+  string password = 6;
+  string roomName = 7;
+  int32 maxPlayers = 8;
+  bool isPublic = 9;
+}
+message NetPlayManager_netPlayCreateRoomReply {
+  int32 value = 1;
+}
+
+message NetPlayManager_netPlayJoinRoomRequest {
+  string ipaddress = 1;
+  int32 port = 2;
+  string username = 3;
+  string password = 4;
+}
+message NetPlayManager_netPlayJoinRoomReply {
+  int32 value = 1;
+}
+
+message NetPlayManager_netPlayRoomInfoRequest {
+}
+message NetPlayManager_netPlayRoomInfoReply {
+  repeated string value = 1;
+}
+
+message NetPlayManager_netPlayIsJoinedRequest {
+}
+message NetPlayManager_netPlayIsJoinedReply {
+  bool value = 1;
+}
+
+message NetPlayManager_netPlaySendMessageRequest {
+  string msg = 1;
+}
+message NetPlayManager_netPlaySendMessageReply {
+}
+
+message NetPlayManager_netPlayKickUserRequest {
+  string username = 1;
+}
+message NetPlayManager_netPlayKickUserReply {
+}
+
+message NetPlayManager_netPlayLeaveRoomRequest {
+}
+message NetPlayManager_netPlayLeaveRoomReply {
+}
+
+message NetPlayManager_netPlayIsModeratorRequest {
+}
+message NetPlayManager_netPlayIsModeratorReply {
+  bool value = 1;
+}
+
+message NetPlayManager_netPlayGetBanListRequest {
+}
+message NetPlayManager_netPlayGetBanListReply {
+  repeated string value = 1;
+}
+
+message NetPlayManager_netPlayBanUserRequest {
+  string username = 1;
+}
+message NetPlayManager_netPlayBanUserReply {
+}
+
+message NetPlayManager_netPlayUnbanUserRequest {
+  string username = 1;
+}
+message NetPlayManager_netPlayUnbanUserReply {
+}
+
+message NativeLibrary_updatePowerStateRequest {
+  int32 percentage = 1;
+  bool isCharging = 2;
+  bool hasBattery = 3;
+}
+message NativeLibrary_updatePowerStateReply {
+}
+
+message NativeLibrary_isUpdateCheckerEnabledRequest {
+}
+message NativeLibrary_isUpdateCheckerEnabledReply {
+  bool value = 1;
+}
+
+message NativeLibrary_checkForUpdateRequest {
+}
+message NativeLibrary_checkForUpdateReply {
+  repeated string value = 1;
+}
+
+message NativeLibrary_getBuildVersionRequest {
+}
+message NativeLibrary_getBuildVersionReply {
+  string value = 1;
+}
+
+message NativeLibrary_getAllUsersRequest {
+}
+message NativeLibrary_getAllUsersReply {
+  repeated string value = 1;
+}
+
+message NativeLibrary_getUserUsernameRequest {
+  string uuid = 1;
+}
+message NativeLibrary_getUserUsernameReply {
+  string value = 1;
+}
+
+message NativeLibrary_canCreateUserRequest {
+}
+message NativeLibrary_canCreateUserReply {
+  bool value = 1;
+}
+
+message NativeLibrary_createUserRequest {
+  string uuid = 1;
+  string username = 2;
+}
+message NativeLibrary_createUserReply {
+  bool value = 1;
+}
+
+message NativeLibrary_updateUserUsernameRequest {
+  string uuid = 1;
+  string username = 2;
+}
+message NativeLibrary_updateUserUsernameReply {
+  bool value = 1;
+}
+
+message NativeLibrary_removeUserRequest {
+  string uuid = 1;
+}
+message NativeLibrary_removeUserReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getCurrentUserRequest {
+}
+message NativeLibrary_getCurrentUserReply {
+  string value = 1;
+}
+
+message NativeLibrary_setCurrentUserRequest {
+  string uuid = 1;
+}
+message NativeLibrary_setCurrentUserReply {
+  bool value = 1;
+}
+
+message NativeLibrary_getUserImagePathRequest {
+  string uuid = 1;
+}
+message NativeLibrary_getUserImagePathReply {
+  string value = 1;
+}
+
+message NativeLibrary_saveUserImageRequest {
+  string uuid = 1;
+  string imagePath = 2;
+}
+message NativeLibrary_saveUserImageReply {
+  bool value = 1;
+}
+
+message NativeLibrary_reloadProfilesRequest {
+}
+message NativeLibrary_reloadProfilesReply {
+}
+
+message NativeLibrary_getFirmwareAvatarCountRequest {
+}
+message NativeLibrary_getFirmwareAvatarCountReply {
+  int32 value = 1;
+}
+
+message NativeLibrary_getFirmwareAvatarImageRequest {
+  int32 index = 1;
+}
+message NativeLibrary_getFirmwareAvatarImageReply {
+  bytes value = 1;
+}
+
+message NativeLibrary_getDefaultAccountBackupJpegRequest {
+}
+message NativeLibrary_getDefaultAccountBackupJpegReply {
+  bytes value = 1;
+}
+
+message NativeConfig_initializeGlobalConfigRequest {
+}
+message NativeConfig_initializeGlobalConfigReply {
+}
+
+message NativeConfig_unloadGlobalConfigRequest {
+}
+message NativeConfig_unloadGlobalConfigReply {
+}
+
+message NativeConfig_reloadGlobalConfigRequest {
+}
+message NativeConfig_reloadGlobalConfigReply {
+}
+
+message NativeConfig_saveGlobalConfigRequest {
+}
+message NativeConfig_saveGlobalConfigReply {
+}
+
+message NativeConfig_initializePerGameConfigRequest {
+  string programId = 1;
+  string fileName = 2;
+}
+message NativeConfig_initializePerGameConfigReply {
+}
+
+message NativeConfig_isPerGameConfigLoadedRequest {
+}
+message NativeConfig_isPerGameConfigLoadedReply {
+  bool value = 1;
+}
+
+message NativeConfig_savePerGameConfigRequest {
+}
+message NativeConfig_savePerGameConfigReply {
+}
+
+message NativeConfig_unloadPerGameConfigRequest {
+}
+message NativeConfig_unloadPerGameConfigReply {
+}
+
+message NativeConfig_getBooleanRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getBooleanReply {
+  bool value = 1;
+}
+
+message NativeConfig_setBooleanRequest {
+  string key = 1;
+  bool value = 2;
+}
+message NativeConfig_setBooleanReply {
+}
+
+message NativeConfig_getByteRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getByteReply {
+  int32 value = 1;
+}
+
+message NativeConfig_setByteRequest {
+  string key = 1;
+  int32 value = 2;
+}
+message NativeConfig_setByteReply {
+}
+
+message NativeConfig_getShortRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getShortReply {
+  int32 value = 1;
+}
+
+message NativeConfig_setShortRequest {
+  string key = 1;
+  int32 value = 2;
+}
+message NativeConfig_setShortReply {
+}
+
+message NativeConfig_getUnsignedShortRequest {
+  string jkey = 1;
+  bool needGlobal = 2;
+}
+message NativeConfig_getUnsignedShortReply {
+  int32 value = 1;
+}
+
+message NativeConfig_setUnsignedShortRequest {
+  string jkey = 1;
+  int32 value = 2;
+}
+message NativeConfig_setUnsignedShortReply {
+}
+
+message NativeConfig_getIntRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getIntReply {
+  int32 value = 1;
+}
+
+message NativeConfig_setIntRequest {
+  string key = 1;
+  int32 value = 2;
+}
+message NativeConfig_setIntReply {
+}
+
+message NativeConfig_getFloatRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getFloatReply {
+  float value = 1;
+}
+
+message NativeConfig_setFloatRequest {
+  string key = 1;
+  float value = 2;
+}
+message NativeConfig_setFloatReply {
+}
+
+message NativeConfig_getLongRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getLongReply {
+  int64 value = 1;
+}
+
+message NativeConfig_setLongRequest {
+  string key = 1;
+  int64 value = 2;
+}
+message NativeConfig_setLongReply {
+}
+
+message NativeConfig_getStringRequest {
+  string key = 1;
+  bool needsGlobal = 2;
+}
+message NativeConfig_getStringReply {
+  string value = 1;
+}
+
+message NativeConfig_setStringRequest {
+  string key = 1;
+  string value = 2;
+}
+message NativeConfig_setStringReply {
+}
+
+message NativeConfig_getIsRuntimeModifiableRequest {
+  string key = 1;
+}
+message NativeConfig_getIsRuntimeModifiableReply {
+  bool value = 1;
+}
+
+message NativeConfig_getPairedSettingKeyRequest {
+  string key = 1;
+}
+message NativeConfig_getPairedSettingKeyReply {
+  string value = 1;
+}
+
+message NativeConfig_getIsSwitchableRequest {
+  string key = 1;
+}
+message NativeConfig_getIsSwitchableReply {
+  bool value = 1;
+}
+
+message NativeConfig_usingGlobalRequest {
+  string key = 1;
+}
+message NativeConfig_usingGlobalReply {
+  bool value = 1;
+}
+
+message NativeConfig_setGlobalRequest {
+  string key = 1;
+  bool global = 2;
+}
+message NativeConfig_setGlobalReply {
+}
+
+message NativeConfig_getIsSaveableRequest {
+  string key = 1;
+}
+message NativeConfig_getIsSaveableReply {
+  bool value = 1;
+}
+
+message NativeConfig_getDefaultToStringRequest {
+  string key = 1;
+}
+message NativeConfig_getDefaultToStringReply {
+  string value = 1;
+}
+
+message NativeConfig_getGameDirsRequest {
+}
+message NativeConfig_getGameDirsReply {
+  repeated GameDir value = 1;
+}
+
+message NativeConfig_setGameDirsRequest {
+  repeated GameDir dirs = 1;
+}
+message NativeConfig_setGameDirsReply {
+}
+
+message NativeConfig_addGameDirRequest {
+  GameDir dir = 1;
+}
+message NativeConfig_addGameDirReply {
+}
+
+message NativeConfig_setDisabledAddonsRequest {
+  string programId = 1;
+  repeated string disabledAddons = 2;
+}
+message NativeConfig_setDisabledAddonsReply {
+}
+
+message NativeConfig_getOverlayControlDataRequest {
+}
+message NativeConfig_getOverlayControlDataReply {
+  repeated OverlayControlData value = 1;
+}
+
+message NativeConfig_setOverlayControlDataRequest {
+  repeated OverlayControlData overlayControlData = 1;
+}
+message NativeConfig_setOverlayControlDataReply {
+}
+
+message NativeConfig_getInputSettingsRequest {
+  bool global = 1;
+}
+message NativeConfig_getInputSettingsReply {
+  repeated PlayerInput value = 1;
+}
+
+message NativeConfig_setInputSettingsRequest {
+  repeated PlayerInput value = 1;
+  bool global = 2;
+}
+message NativeConfig_setInputSettingsReply {
+}
+
+message NativeConfig_saveControlPlayerValuesRequest {
+}
+message NativeConfig_saveControlPlayerValuesReply {
+}
+
+message NativeConfig_getSaveDirRequest {
+}
+message NativeConfig_getSaveDirReply {
+  string value = 1;
+}
+
+message NativeConfig_getDefaultSaveDirRequest {
+}
+message NativeConfig_getDefaultSaveDirReply {
+  string value = 1;
+}
+
+message NativeConfig_setSaveDirRequest {
+  string path = 1;
+}
+message NativeConfig_setSaveDirReply {
+}
+
+message NativeConfig_getNandDirRequest {
+}
+message NativeConfig_getNandDirReply {
+  string value = 1;
+}
+
+message NativeConfig_setNandDirRequest {
+  string path = 1;
+}
+message NativeConfig_setNandDirReply {
+}
+
+message NativeConfig_getSdmcDirRequest {
+}
+message NativeConfig_getSdmcDirReply {
+  string value = 1;
+}
+
+message NativeConfig_setSdmcDirRequest {
+  string path = 1;
+}
+message NativeConfig_setSdmcDirReply {
+}
+
+message NativeConfig_getExternalContentDirsRequest {
+}
+message NativeConfig_getExternalContentDirsReply {
+  repeated string value = 1;
+}
+
+message NativeConfig_setExternalContentDirsRequest {
+  repeated string dirs = 1;
+}
+message NativeConfig_setExternalContentDirsReply {
+}
+
+message NativeFreedrenoConfig_setFreedrenoBasePathRequest {
+  string basePath = 1;
+}
+message NativeFreedrenoConfig_setFreedrenoBasePathReply {
+}
+
+message NativeFreedrenoConfig_initializeFreedrenoConfigRequest {
+}
+message NativeFreedrenoConfig_initializeFreedrenoConfigReply {
+}
+
+message NativeFreedrenoConfig_saveFreedrenoConfigRequest {
+}
+message NativeFreedrenoConfig_saveFreedrenoConfigReply {
+}
+
+message NativeFreedrenoConfig_reloadFreedrenoConfigRequest {
+}
+message NativeFreedrenoConfig_reloadFreedrenoConfigReply {
+}
+
+message NativeFreedrenoConfig_setFreedrenoEnvRequest {
+  string varName = 1;
+  string value = 2;
+}
+message NativeFreedrenoConfig_setFreedrenoEnvReply {
+  bool value = 1;
+}
+
+message NativeFreedrenoConfig_getFreedrenoEnvRequest {
+  string varName = 1;
+}
+message NativeFreedrenoConfig_getFreedrenoEnvReply {
+  string value = 1;
+}
+
+message NativeFreedrenoConfig_getFreedrenoEnvNamesRequest {
+}
+message NativeFreedrenoConfig_getFreedrenoEnvNamesReply {
+  bytes value = 1;
+}
+
+message NativeFreedrenoConfig_clearFreedrenoEnvRequest {
+  string varName = 1;
+}
+message NativeFreedrenoConfig_clearFreedrenoEnvReply {
+  bool value = 1;
+}
+
+message NativeFreedrenoConfig_clearAllFreedrenoEnvRequest {
+}
+message NativeFreedrenoConfig_clearAllFreedrenoEnvReply {
+}
+
+message NativeFreedrenoConfig_loadPerGameConfigRequest {
+  string programId = 1;
+}
+message NativeFreedrenoConfig_loadPerGameConfigReply {
+  bool value = 1;
+}
+
+message NativeFreedrenoConfig_loadPerGameConfigWithGlobalFallbackRequest {
+  string programId = 1;
+}
+message NativeFreedrenoConfig_loadPerGameConfigWithGlobalFallbackReply {
+  bool value = 1;
+}
+
+message NativeFreedrenoConfig_savePerGameConfigRequest {
+  string programId = 1;
+}
+message NativeFreedrenoConfig_savePerGameConfigReply {
+  bool value = 1;
+}
+
+message NativeInput_onGamePadButtonEventRequest {
+  string guid = 1;
+  int32 port = 2;
+  int32 buttonId = 3;
+  int32 action = 4;
+}
+message NativeInput_onGamePadButtonEventReply {
+}
+
+message NativeInput_onGamePadAxisEventRequest {
+  string guid = 1;
+  int32 port = 2;
+  int32 axis = 3;
+  float value = 4;
+}
+message NativeInput_onGamePadAxisEventReply {
+}
+
+message NativeInput_onReadNfcTagRequest {
+  bytes data = 1;
+}
+message NativeInput_onReadNfcTagReply {
+}
+
+message NativeInput_onRemoveNfcTagRequest {
+}
+message NativeInput_onRemoveNfcTagReply {
+}
+
+message NativeInput_onTouchPressedRequest {
+  int32 fingerId = 1;
+  float xAxis = 2;
+  float yAxis = 3;
+}
+message NativeInput_onTouchPressedReply {
+}
+
+message NativeInput_onTouchMovedRequest {
+  int32 fingerId = 1;
+  float xAxis = 2;
+  float yAxis = 3;
+}
+message NativeInput_onTouchMovedReply {
+}
+
+message NativeInput_onTouchReleasedRequest {
+  int32 fingerId = 1;
+}
+message NativeInput_onTouchReleasedReply {
+}
+
+message NativeInput_onOverlayButtonEventImplRequest {
+  int32 port = 1;
+  int32 buttonId = 2;
+  int32 action = 3;
+}
+message NativeInput_onOverlayButtonEventImplReply {
+}
+
+message NativeInput_onOverlayJoystickEventImplRequest {
+  int32 port = 1;
+  int32 stickId = 2;
+  float xAxis = 3;
+  float yAxis = 4;
+}
+message NativeInput_onOverlayJoystickEventImplReply {
+}
+
+message NativeInput_onDeviceMotionEventRequest {
+  int32 port = 1;
+  int64 deltaTimestamp = 2;
+  float xGyro = 3;
+  float yGyro = 4;
+  float zGyro = 5;
+  float xAccel = 6;
+  float yAccel = 7;
+  float zAccel = 8;
+}
+message NativeInput_onDeviceMotionEventReply {
+}
+
+message NativeInput_reloadInputDevicesRequest {
+}
+message NativeInput_reloadInputDevicesReply {
+}
+
+message NativeInput_getInputDevicesRequest {
+}
+message NativeInput_getInputDevicesReply {
+  repeated string value = 1;
+}
+
+message NativeInput_loadInputProfilesRequest {
+}
+message NativeInput_loadInputProfilesReply {
+}
+
+message NativeInput_getInputProfileNamesRequest {
+}
+message NativeInput_getInputProfileNamesReply {
+  repeated string value = 1;
+}
+
+message NativeInput_isProfileNameValidRequest {
+  string name = 1;
+}
+message NativeInput_isProfileNameValidReply {
+  bool value = 1;
+}
+
+message NativeInput_createProfileRequest {
+  string name = 1;
+  int32 playerIndex = 2;
+}
+message NativeInput_createProfileReply {
+  bool value = 1;
+}
+
+message NativeInput_deleteProfileRequest {
+  string name = 1;
+  int32 playerIndex = 2;
+}
+message NativeInput_deleteProfileReply {
+  bool value = 1;
+}
+
+message NativeInput_loadProfileRequest {
+  string name = 1;
+  int32 playerIndex = 2;
+}
+message NativeInput_loadProfileReply {
+  bool value = 1;
+}
+
+message NativeInput_saveProfileRequest {
+  string name = 1;
+  int32 playerIndex = 2;
+}
+message NativeInput_saveProfileReply {
+  bool value = 1;
+}
+
+message NativeInput_loadPerGameConfigurationRequest {
+  int32 playerIndex = 1;
+  int32 selectedIndex = 2;
+  string selectedProfileName = 3;
+}
+message NativeInput_loadPerGameConfigurationReply {
+}
+
+message NativeInput_beginMappingRequest {
+  int32 type = 1;
+}
+message NativeInput_beginMappingReply {
+}
+
+message NativeInput_getNextInputRequest {
+}
+message NativeInput_getNextInputReply {
+  string value = 1;
+}
+
+message NativeInput_stopMappingRequest {
+}
+message NativeInput_stopMappingReply {
+}
+
+message NativeInput_updateMappingsWithDefaultImplRequest {
+  int32 playerIndex = 1;
+  string deviceParams = 2;
+  string displayName = 3;
+}
+message NativeInput_updateMappingsWithDefaultImplReply {
+}
+
+message NativeInput_getButtonParamImplRequest {
+  int32 playerIndex = 1;
+  int32 buttonId = 2;
+}
+message NativeInput_getButtonParamImplReply {
+  string value = 1;
+}
+
+message NativeInput_setButtonParamImplRequest {
+  int32 playerIndex = 1;
+  int32 buttonId = 2;
+  string param = 3;
+}
+message NativeInput_setButtonParamImplReply {
+}
+
+message NativeInput_getStickParamImplRequest {
+  int32 playerIndex = 1;
+  int32 stickId = 2;
+}
+message NativeInput_getStickParamImplReply {
+  string value = 1;
+}
+
+message NativeInput_setStickParamImplRequest {
+  int32 playerIndex = 1;
+  int32 stickId = 2;
+  string param = 3;
+}
+message NativeInput_setStickParamImplReply {
+}
+
+message NativeInput_getButtonNameImplRequest {
+  string param = 1;
+}
+message NativeInput_getButtonNameImplReply {
+  int32 value = 1;
+}
+
+message NativeInput_getSupportedStyleTagsImplRequest {
+  int32 playerIndex = 1;
+}
+message NativeInput_getSupportedStyleTagsImplReply {
+  repeated int32 value = 1;
+}
+
+message NativeInput_getStyleIndexImplRequest {
+  int32 playerIndex = 1;
+}
+message NativeInput_getStyleIndexImplReply {
+  int32 value = 1;
+}
+
+message NativeInput_setStyleIndexImplRequest {
+  int32 playerIndex = 1;
+  int32 styleIndex = 2;
+}
+message NativeInput_setStyleIndexImplReply {
+}
+
+message NativeInput_isControllerImplRequest {
+  string params = 1;
+}
+message NativeInput_isControllerImplReply {
+  bool value = 1;
+}
+
+message NativeInput_getIsConnectedRequest {
+  int32 playerIndex = 1;
+}
+message NativeInput_getIsConnectedReply {
+  bool value = 1;
+}
+
+message NativeInput_connectControllersImplRequest {
+  repeated bool connected = 1;
+}
+message NativeInput_connectControllersImplReply {
+}
+
+message NativeInput_resetControllerMappingsRequest {
+  int32 playerIndex = 1;
+}
+message NativeInput_resetControllerMappingsReply {
+}
+
+message Log_debugRequest {
+  string message = 1;
+}
+message Log_debugReply {
+}
+
+message Log_warningRequest {
+  string message = 1;
+}
+message Log_warningReply {
+}
+
+message Log_infoRequest {
+  string message = 1;
+}
+message Log_infoReply {
+}
+
+message Log_errorRequest {
+  string message = 1;
+}
+message Log_errorReply {
+}
+
+message NativePostProcessing_getCatalogJsonRequest {
+}
+message NativePostProcessing_getCatalogJsonReply {
+  string value = 1;
+}
+
+message NativePostProcessing_getChainJsonRequest {
+}
+message NativePostProcessing_getChainJsonReply {
+  string value = 1;
+}
+
+message NativePostProcessing_appendRequest {
+  string jfile = 1;
+  string jtechnique = 2;
+}
+message NativePostProcessing_appendReply {
+}
+
+message NativePostProcessing_replaceRequest {
+  int32 index = 1;
+  string jfile = 2;
+  string jtechnique = 3;
+}
+message NativePostProcessing_replaceReply {
+}
+
+message NativePostProcessing_removeRequest {
+  int32 index = 1;
+}
+message NativePostProcessing_removeReply {
+}
+
+message NativePostProcessing_moveRequest {
+  int32 index = 1;
+  int32 delta = 2;
+}
+message NativePostProcessing_moveReply {
+}
+
+message NativePostProcessing_resetValuesRequest {
+  int32 index = 1;
+}
+message NativePostProcessing_resetValuesReply {
+}
+
+message NativePostProcessing_getValueRequest {
+  int32 index = 1;
+  string juniform = 2;
+  int32 component = 3;
+}
+message NativePostProcessing_getValueReply {
+  float value = 1;
+}
+
+message NativePostProcessing_hasValueRequest {
+  int32 index = 1;
+  string juniform = 2;
+}
+message NativePostProcessing_hasValueReply {
+  bool value = 1;
+}
+
+message NativePostProcessing_setValueRequest {
+  int32 index = 1;
+  string juniform = 2;
+  int32 component = 3;
+  float value = 4;
+}
+message NativePostProcessing_setValueReply {
+}
+
+message NativePostProcessing_storeRequest {
+}
+message NativePostProcessing_storeReply {
+}
+
+message NativePostProcessing_reloadRequest {
+}
+message NativePostProcessing_reloadReply {
+}
+
+message NativePostProcessing_clearChainRequest {
+}
+message NativePostProcessing_clearChainReply {
+}
+
+message NativePostProcessing_getShaderDirectoryRequest {
+}
+message NativePostProcessing_getShaderDirectoryReply {
+  string value = 1;
+}
+
+message NativePostProcessing_getPresetsJsonRequest {
+}
+message NativePostProcessing_getPresetsJsonReply {
+  string value = 1;
+}
+
+message NativePostProcessing_getActivePresetRequest {
+}
+message NativePostProcessing_getActivePresetReply {
+  string value = 1;
+}
+
+message NativePostProcessing_isPresetModifiedRequest {
+}
+message NativePostProcessing_isPresetModifiedReply {
+  bool value = 1;
+}
+
+message NativePostProcessing_applyPresetRequest {
+  string jname = 1;
+}
+message NativePostProcessing_applyPresetReply {
+  bool value = 1;
+}
+
+message NativePostProcessing_savePresetRequest {
+  string jname = 1;
+  string jdescription = 2;
+}
+message NativePostProcessing_savePresetReply {
+  bool value = 1;
+}
+
+message NativePostProcessing_deletePresetRequest {
+  string jname = 1;
+}
+message NativePostProcessing_deletePresetReply {
+  bool value = 1;
+}
+
+message NativePostProcessing_clearPresetRequest {
+}
+message NativePostProcessing_clearPresetReply {
+}
+
+message NativePostProcessing_isEnabledRequest {
+}
+message NativePostProcessing_isEnabledReply {
+  bool value = 1;
+}
+
+message NativePostProcessing_setEnabledRequest {
+  bool enabled = 1;
+}
+message NativePostProcessing_setEnabledReply {
+}
+
+enum FrontendMethod {
+  FRONTEND_NULL_METHOD = 0;
+  NativeLibrary_startMainLooper = 1;
+  NativeLibrary_updateProgress = 2;
+  NativeLibrary_exitEmulationActivity = 3;
+  NativeLibrary_onEmulationStarted = 4;
+  NativeLibrary_onEmulationStopped = 5;
+  NativeLibrary_onProgramChanged = 6;
+  NativeLibrary_getParentDirectory = 7;
+  NativeLibrary_getFilename = 8;
+  NativeLibrary_getSize = 9;
+  NativeLibrary_isDirectory = 10;
+  NativeLibrary_exists = 11;
+  NativeLibrary_openContentUri = 12;
+  NativeLibrary_setCurrentThreadName = 13;
+  NativeInput_getAxesOfController = 14;
+  NativeInput_getKeysOfController = 15;
+  NativeInput_getPropertyOfControllers = 16;
+  SoftwareKeyboard_executeNormal = 17;
+  SoftwareKeyboard_executeInline = 18;
+  DiskShaderCacheProgress_loadProgress = 19;
+  NetPlayManager_addNetPlayMessage = 20;
+  NetPlayManager_clearChat = 21;
+  NativeLibrary_getFileExtension = 22;
+  NativeLibrary_copyFileToStorage = 23;
+  NativeLibrary_openExternalUrl = 24;
+  NativeLibrary_startPresent = 25;
+}
+
+message NativeLibrary_startMainLooperRequest {
+}
+message NativeLibrary_startMainLooperReply {
+  int32 value = 1;
+}
+message NativeLibrary_startPresentRequest {
+}
+message NativeLibrary_startPresentReply {
+}
+message NativeLibrary_updateProgressRequest {
+  int64 max = 1;
+  int64 progress = 2;
+}
+message NativeLibrary_updateProgressReply {
+  bool value = 1;
+}
+message NativeLibrary_exitEmulationActivityRequest {
+  int32 resultCode = 1;
+}
+message NativeLibrary_exitEmulationActivityReply {
+}
+message NativeLibrary_onEmulationStartedRequest {
+}
+message NativeLibrary_onEmulationStartedReply {
+}
+message NativeLibrary_onEmulationStoppedRequest {
+  int32 status = 1;
+}
+message NativeLibrary_onEmulationStoppedReply {
+}
+message NativeLibrary_onProgramChangedRequest {
+  int32 programIndex = 1;
+}
+message NativeLibrary_onProgramChangedReply {
+}
+message NativeLibrary_getParentDirectoryRequest {
+  string path = 1;
+}
+message NativeLibrary_getParentDirectoryReply {
+  string value = 1;
+}
+message NativeLibrary_getFilenameRequest {
+  string path = 1;
+}
+message NativeLibrary_getFilenameReply {
+  string value = 1;
+}
+message NativeLibrary_getSizeRequest {
+  string path = 1;
+}
+message NativeLibrary_getSizeReply {
+  int64 value = 1;
+}
+message NativeLibrary_isDirectoryRequest {
+  string path = 1;
+}
+message NativeLibrary_isDirectoryReply {
+  bool value = 1;
+}
+message NativeLibrary_existsRequest {
+  string path = 1;
+}
+message NativeLibrary_existsReply {
+  bool value = 1;
+}
+message NativeLibrary_openContentUriRequest {
+  string uri = 1;
+  string mode = 2;
+  int64 fdAddr = 3;
+}
+message NativeLibrary_openContentUriReply {
+}
+message NativeLibrary_setCurrentThreadNameRequest {
+  string name = 1;
+}
+message NativeLibrary_setCurrentThreadNameReply {
+  int64 value = 1;
+}
+message NativeInput_getAxesOfControllerRequest {
+  string guid = 1;
+}
+message NativeInput_getAxesOfControllerReply {
+  repeated int32 value = 1;
+}
+message NativeInput_getKeysOfControllerRequest {
+  string guid = 1;
+}
+message NativeInput_getKeysOfControllerReply {
+  repeated int32 value = 1;
+}
+message NativeInput_getPropertyOfControllersRequest {
+}
+message NativeInput_getPropertyOfControllersReply {
+  repeated string value = 1;
+}
+message SoftwareKeyboard_executeNormalRequest {
+  KeyboardConfig config = 1;
+}
+message SoftwareKeyboard_executeNormalReply {
+  KeyboardData value = 1;
+}
+message SoftwareKeyboard_executeInlineRequest {
+  KeyboardConfig config = 1;
+}
+message SoftwareKeyboard_executeInlineReply {
+}
+message DiskShaderCacheProgress_loadProgressRequest {
+  int32 stage = 1;
+  int32 progress = 2;
+  int32 max = 3;
+}
+message DiskShaderCacheProgress_loadProgressReply {
+}
+message NetPlayManager_addNetPlayMessageRequest {
+  int32 type = 1;
+  string message = 2;
+}
+message NetPlayManager_addNetPlayMessageReply {
+}
+message NetPlayManager_clearChatRequest {
+}
+message NetPlayManager_clearChatReply {
+}
+message NativeLibrary_getFileExtensionRequest {
+  string source = 1;
+}
+message NativeLibrary_getFileExtensionReply {
+  string value = 1;
+}
+message NativeLibrary_copyFileToStorageRequest {
+  string source = 1;
+  string destdir = 2;
+}
+message NativeLibrary_copyFileToStorageReply {
+  bool value = 1;
+}
+message NativeLibrary_openExternalUrlRequest {
+  string url = 1;
+}
+message NativeLibrary_openExternalUrlReply {
+}

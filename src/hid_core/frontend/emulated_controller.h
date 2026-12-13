@@ -111,6 +111,7 @@ struct ControllerMotion {
     Common::Vec<f32, 3> rotation{};
     Common::Vec<f32, 3> euler{};
     std::array<Common::Vec<f32, 3>, 3> orientation{};
+    u64 delta_time{};
     bool is_at_rest{};
 };
 

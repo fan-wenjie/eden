@@ -121,7 +121,6 @@ abstract class SettingsItem(
             BooleanSetting.RENDERER_FRAME_GEN.key,
             IntSetting.RENDERER_FRAME_GEN_MULTIPLIER.key,
             IntSetting.RENDERER_FRAME_GEN_TARGET_RATE.key,
-            IntSetting.RENDERER_FRAME_GEN_QUEUE_TARGET.key,
             BooleanSetting.RENDERER_FRAME_GEN_FLOW_SCALE_AUTO.key,
             IntSetting.RENDERER_FRAME_GEN_FLOW_SCALE.key
         )
@@ -609,14 +608,6 @@ abstract class SettingsItem(
 
             put(
                 SingleChoiceSetting(
-                    IntSetting.RENDERER_VSYNC,
-                    titleId = R.string.renderer_vsync,
-                    choicesId = R.array.rendererVSyncNames,
-                    valuesId = R.array.rendererVSyncValues
-                )
-            )
-            put(
-                SingleChoiceSetting(
                     IntSetting.RENDERER_SCALING_FILTER,
                     titleId = R.string.renderer_scaling_filter,
                     choicesId = R.array.rendererScalingFilterNames,
@@ -651,6 +642,14 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SingleChoiceSetting(
+                    IntSetting.RENDERER_VSYNC,
+                    titleId = R.string.renderer_vsync,
+                    choicesId = R.array.rendererVSyncNames,
+                    valuesId = R.array.rendererVSyncValues
+                )
+            )
+            put(
                 SwitchSetting(
                     BooleanSetting.RENDERER_FRAME_GEN,
                     titleId = R.string.frame_gen,
@@ -673,15 +672,6 @@ abstract class SettingsItem(
                     descriptionId = R.string.frame_gen_target_rate_description,
                     choicesId = R.array.frameGenTargetRateNames,
                     valuesId = R.array.frameGenTargetRateValues
-                )
-            )
-            put(
-                SingleChoiceSetting(
-                    IntSetting.RENDERER_FRAME_GEN_QUEUE_TARGET,
-                    titleId = R.string.frame_gen_queue_target,
-                    descriptionId = R.string.frame_gen_queue_target_description,
-                    choicesId = R.array.frameGenQueueTargetNames,
-                    valuesId = R.array.frameGenQueueTargetValues
                 )
             )
             put(

@@ -117,7 +117,6 @@ class SettingsFragmentPresenter(
             ) {
                 add(IntSetting.RENDERER_FRAME_GEN_MULTIPLIER.key)
             }
-            add(IntSetting.RENDERER_FRAME_GEN_QUEUE_TARGET.key)
             add(BooleanSetting.RENDERER_FRAME_GEN_FLOW_SCALE_AUTO.key)
             if (!BooleanSetting.RENDERER_FRAME_GEN_FLOW_SCALE_AUTO.getBoolean(
                     getNeedsGlobalForKey(BooleanSetting.RENDERER_FRAME_GEN_FLOW_SCALE_AUTO.key)
@@ -529,12 +528,12 @@ class SettingsFragmentPresenter(
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         sl.apply {
             add(IntSetting.RENDERER_RESOLUTION.key)
-            add(IntSetting.RENDERER_VSYNC.key)
             add(IntSetting.RENDERER_SCALING_FILTER.key)
             if (isSharpnessScalingFilterSelected()) {
                 add(IntSetting.FSR_SHARPENING_SLIDER.key)
             }
             add(IntSetting.RENDERER_ANTI_ALIASING.key)
+            add(IntSetting.RENDERER_VSYNC.key)
 
             add(HeaderSetting(R.string.advanced))
 
@@ -1546,8 +1545,18 @@ class SettingsFragmentPresenter(
             add(IntSetting.CPU_BACKEND.key)
             add(IntSetting.CPU_ACCURACY.key)
             add(BooleanSetting.USE_AUTO_STUB.key)
-            add(SettingsItem.FASTMEM_COMBINED)
-            add(BooleanSetting.CPUOPT_UNSAFE_HOST_MMU.key)
+            if (IntSetting.CPU_ACCURACY.getInt(
+                    getNeedsGlobalForKey(IntSetting.CPU_ACCURACY.key)
+                ) == 4
+            ) {
+                add(SettingsItem.FASTMEM_COMBINED)
+            }
+            if (IntSetting.CPU_ACCURACY.getInt(
+                    getNeedsGlobalForKey(IntSetting.CPU_ACCURACY.key)
+                ) == 2
+            ) {
+                add(BooleanSetting.CPUOPT_UNSAFE_HOST_MMU.key)
+            }
 
             if (!NativeConfig.isPerGameConfigLoaded()) {
                 add(HeaderSetting(R.string.log))
