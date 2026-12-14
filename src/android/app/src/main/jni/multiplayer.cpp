@@ -1,24 +1,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "frontend_client.h"
 #include "multiplayer.h"
+#include "binder.h"
 
 #include "core/core.h"
+#include "common/logging.h"
 #include "android/log.h"
 
-#include "common/logging.h"
+import web_service;
+import network;
 
 #include <thread>
 #include <chrono>
-
-import web_service;
-
-import common;
-import common.settings;
-import common.android;
-import network;
-
-namespace IDCache = Common::Android;
 
 AndroidMultiplayer::AndroidMultiplayer(Core::System &system_,
                                        std::shared_ptr<Core::AnnounceMultiplayerSession> session)
@@ -26,19 +21,12 @@ AndroidMultiplayer::AndroidMultiplayer(Core::System &system_,
 
 AndroidMultiplayer::~AndroidMultiplayer() = default;
 
-void AndroidMultiplayer::AddNetPlayMessage(jint type, jstring msg) {
-    IDCache::GetEnvForThread()->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
-                                                     IDCache::GetAddNetPlayMessage(), type, msg);
-}
-
 void AndroidMultiplayer::AddNetPlayMessage(int type, const std::string &msg) {
-    JNIEnv *env = IDCache::GetEnvForThread();
-    AddNetPlayMessage(type, Common::Android::ToJString(env, msg));
+    FrontendClient::Instance().NetPlayManager_addNetPlayMessage(type, msg);
 }
 
 void AndroidMultiplayer::ClearChat() {
-    IDCache::GetEnvForThread()->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
-                                                     IDCache::ClearChat());
+    FrontendClient::Instance().NetPlayManager_clearChat();
 }
 
 bool AndroidMultiplayer::NetworkInit() {
@@ -234,7 +222,9 @@ NetPlayStatus AndroidMultiplayer::NetPlayJoinRoom(const std::string &ipaddress, 
         return NetPlayStatus::NETWORK_ERROR;
     }
 
-    port = (port == 0) ? Network::DefaultRoomPort : static_cast<u16>(port);
+    port =
+            (port == 0) ? Network::DefaultRoomPort : static_cast<u16>(port);
+
 
     if (member->GetState() == Network::RoomMember::State::Joining || member->IsConnected()) {
         return NetPlayStatus::ALREADY_IN_ROOM;
@@ -328,13 +318,6 @@ bool AndroidMultiplayer::NetPlayIsJoined() {
             member->GetState() == Network::RoomMember::State::Moderator);
 }
 
-bool AndroidMultiplayer::NetPlayIsHostedRoom() {
-    if (auto room = Network::GetRoom().lock()) {
-        return room->GetState() == Network::Room::State::Open;
-    }
-    return false;
-}
-
 void AndroidMultiplayer::NetPlayLeaveRoom() {
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
@@ -410,3 +393,6 @@ std::vector<std::string> AndroidMultiplayer::NetPlayGetBanList() {
     }
     return ban_list;
 }
+
+// eden's Network layer dropped the VerifyUser backend, so room creation no
+// longer needs a verification object.

@@ -49,8 +49,9 @@ endif()
 
 if (ANDROID)
     target_sources(input_common PRIVATE
-        drivers/android.cpp
         drivers/android.h)
+    # Same split as common/fs/fs_android.h: the IPC-backed driver is implemented in
+    # the app's jni sources (jni/android_input.cpp), so only the header lives here.
 
     target_link_libraries(input_common PRIVATE android)
 else()

@@ -3,6 +3,9 @@
 
 package org.yuzu.yuzu_emu.utils
 
+import org.yuzu.yuzu_emu.Backend
+import org.yuzu.yuzu_emu.backendCall
+
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -20,51 +23,79 @@ object NativePostProcessing {
     const val UI_COLOR = 6
     const val UI_INPUT_BOX = 7
 
-    external fun getCatalogJson(): String
+    fun getCatalogJson() =
+        backendCall(Backend.stub::NativePostProcessing_getCatalogJson)
 
-    external fun getChainJson(): String
+    fun getChainJson() =
+        backendCall(Backend.stub::NativePostProcessing_getChainJson)
 
-    external fun append(file: String, technique: String)
+    fun append(file: String, technique: String) =
+        backendCall(Backend.stub::NativePostProcessing_append, file, technique)
 
-    external fun replace(index: Int, file: String, technique: String)
+    fun replace(index: Int, file: String, technique: String) =
+        backendCall(Backend.stub::NativePostProcessing_replace, index, file, technique)
 
-    external fun remove(index: Int)
+    fun remove(index: Int) =
+        backendCall(Backend.stub::NativePostProcessing_remove, index)
 
-    external fun move(index: Int, delta: Int)
+    fun move(index: Int, delta: Int) =
+        backendCall(Backend.stub::NativePostProcessing_move, index, delta)
 
-    external fun resetValues(index: Int)
+    fun resetValues(index: Int) =
+        backendCall(Backend.stub::NativePostProcessing_resetValues, index)
 
-    external fun getValue(index: Int, uniform: String, component: Int): Float
+    fun getValue(index: Int, uniform: String, component: Int) =
+        backendCall(Backend.stub::NativePostProcessing_getValue, index, uniform, component)
 
-    external fun hasValue(index: Int, uniform: String): Boolean
+    fun hasValue(index: Int, uniform: String) =
+        backendCall(Backend.stub::NativePostProcessing_hasValue, index, uniform)
 
-    external fun setValue(index: Int, uniform: String, component: Int, value: Float)
+    fun setValue(index: Int, uniform: String, component: Int, value: Float) =
+        backendCall(
+            Backend.stub::NativePostProcessing_setValue,
+            index,
+            uniform,
+            component,
+            value
+        )
 
-    external fun store()
 
-    external fun reload()
+    fun store() =
+        backendCall(Backend.stub::NativePostProcessing_store)
 
-    external fun clearChain()
+    fun reload() =
+        backendCall(Backend.stub::NativePostProcessing_reload)
 
-    external fun getPresetsJson(): String
+    fun clearChain() =
+        backendCall(Backend.stub::NativePostProcessing_clearChain)
 
-    external fun getActivePreset(): String
+    fun getPresetsJson() =
+        backendCall(Backend.stub::NativePostProcessing_getPresetsJson)
 
-    external fun isPresetModified(): Boolean
+    fun getActivePreset() =
+        backendCall(Backend.stub::NativePostProcessing_getActivePreset)
 
-    external fun applyPreset(name: String): Boolean
+    fun isPresetModified() =
+        backendCall(Backend.stub::NativePostProcessing_isPresetModified)
 
-    external fun savePreset(name: String, description: String): Boolean
+    fun applyPreset(name: String) =
+        backendCall(Backend.stub::NativePostProcessing_applyPreset, name)
 
-    external fun deletePreset(name: String): Boolean
+    fun savePreset(name: String, description: String) =
+        backendCall(Backend.stub::NativePostProcessing_savePreset, name, description)
 
-    external fun clearPreset()
+    fun deletePreset(name: String) =
+        backendCall(Backend.stub::NativePostProcessing_deletePreset, name)
 
-    external fun isEnabled(): Boolean
+    fun clearPreset() =
+        backendCall(Backend.stub::NativePostProcessing_clearPreset)
 
-    external fun setEnabled(enabled: Boolean)
+    fun isEnabled() =
+        backendCall(Backend.stub::NativePostProcessing_isEnabled)
 
-    external fun getPresetDirectory(): String
+    fun setEnabled(enabled: Boolean) =
+        backendCall(Backend.stub::NativePostProcessing_setEnabled, enabled)
+
 
     fun persist() {
         val perGame = NativeConfig.isPerGameConfigLoaded()
@@ -77,7 +108,9 @@ object NativePostProcessing {
     }
 
 
-    external fun getShaderDirectory(): String
+    fun getShaderDirectory() =
+        backendCall(Backend.stub::NativePostProcessing_getShaderDirectory)
+
 
     data class Uniform(
         val name: String,

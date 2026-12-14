@@ -110,6 +110,10 @@ struct ControllerMotion {
     Common::Vec<f32, 3> rotation{};
     Common::Vec<f32, 3> euler{};
     std::array<Common::Vec<f32, 3>, 3> orientation{};
+#ifdef __ANDROID__
+    /// Sample interval reported by the Android motion source, in nanoseconds.
+    u64 delta_time{};
+#endif
     bool is_at_rest{};
 };
 

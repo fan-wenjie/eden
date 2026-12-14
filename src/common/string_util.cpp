@@ -25,6 +25,10 @@ module;
 #include <windows.h>
 #endif
 
+#ifdef __ANDROID__
+#include "common/fs/fs_android.h"
+#endif
+
 module common;
 
 #ifdef __ANDROID__

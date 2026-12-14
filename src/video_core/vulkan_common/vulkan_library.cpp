@@ -19,8 +19,15 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     [[maybe_unused]] Core::Frontend::GraphicsContext* context) {
     LOG_DEBUG(Render_Vulkan, "Looking for a Vulkan library");
 #if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)
-    // Android manages its Vulkan driver from the frontend.
-    return context->GetDriverLibrary();
+    // The Android frontend owns the Vulkan loader and hands it to the emulation session before
+    // the renderer starts. Opening a loader behind its back would silently diverge from that
+    // hand-off, so a missing library is a hard error here.
+    auto library = context ? context->GetDriverLibrary() : nullptr;
+    if (!library || !library->IsOpen()) {
+        LOG_CRITICAL(Render_Vulkan, "Android renderer started without a Vulkan driver library");
+        std::abort();
+    }
+    return library;
 #else
     auto library = std::make_shared<Common::DynamicLibrary>();
 #ifdef __APPLE__

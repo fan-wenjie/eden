@@ -15,6 +15,10 @@ module;
 
 #include "common/logging.h"
 
+#ifdef __ANDROID__
+#include "common/fs/fs_android.h"
+#endif
+
 #ifdef _WIN32
 
 // broken GCC workaround(?)
@@ -43,10 +47,6 @@ module common.fs;
 import :types;
 import :util;
 import :file;
-
-#ifdef __ANDROID__
-import :android;
-#endif
 
 import common;
 import common.types;

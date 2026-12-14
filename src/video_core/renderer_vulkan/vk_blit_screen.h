@@ -47,7 +47,8 @@ class BlitScreen {
 public:
     explicit BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory, const Device& device,
                         MemoryAllocator& memory_allocator, PresentManager& present_manager,
-                        Scheduler& scheduler, const PresentFilters& filters);
+                        Scheduler& scheduler, const PresentFilters& filters,
+                        bool owns_present_frames = false);
     ~BlitScreen();
 
     void DrawToFrame(const Device& device, RasterizerVulkan& rasterizer, Frame* frame,
@@ -85,6 +86,10 @@ private:
     Settings::ScalingFilter scaling_filter{};
     std::unique_ptr<WindowAdaptPass> window_adapt{};
     bool overlay_panels = false;
+    /// True only for the display BlitScreen, whose Frame comes from PresentManager's slot pool.
+    /// Applet capture and screenshots use a self-contained local Frame and must not rebuild the
+    /// display ring when their layout differs from the window extent.
+    bool owns_present_frames = false;
     std::list<Layer> layers{};
 };
 

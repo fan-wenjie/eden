@@ -1,29 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
-// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
 
-module;
-
+#include <cstdint>
 #include <string>
-#include <vector>
 
-#include <jni.h>
-
-export module common.fs:android;
-
-export namespace Common::FS::Android {
-
-inline JavaVM* g_jvm = nullptr;
-inline jclass native_library = nullptr;
-
-inline jmethodID s_get_parent_directory;
-inline jmethodID s_get_filename;
-inline jmethodID s_get_size;
-inline jmethodID s_is_directory;
-inline jmethodID s_file_exists;
-inline jmethodID s_open_content_uri;
+// The Android content-URI filesystem seam. The backend process implements these in
+// src/android/app/src/main/jni/fs_android.cpp on top of the frontend IPC channel. Keep this a
+// plain header instead of a module partition: the implementation lives in a different target,
+// and declarations must keep global module linkage so the two objects link together.
+namespace Common::FS::Android {
 
 enum class OpenMode {
     Read,
@@ -36,12 +23,7 @@ enum class OpenMode {
     Never
 };
 
-void RegisterCallbacks(JNIEnv* env, jclass clazz);
-
-void UnRegisterCallbacks();
-
 bool IsContentUri(const std::string& path);
-
 int OpenContentUri(const std::string& filepath, OpenMode openmode);
 std::uint64_t GetSize(const std::string& filepath);
 bool IsDirectory(const std::string& filepath);

@@ -451,6 +451,11 @@ if (lz4_ADDED)
 endif()
 
 # zstd
+# Android only consumes the static target; building the shared library just
+# makes AGP package an unused libzstd.so into the APK.
+if (ANDROID)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "Build zstd shared library" FORCE)
+endif()
 AddJsonPackage(zstd)
 
 if (zstd_ADDED)

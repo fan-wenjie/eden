@@ -90,6 +90,57 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     // External listener for EmulationFragment joypad overlay auto-hide
     var touchEventListener: ((MotionEvent) -> Unit)? = null
 
+    // Offset of the centered SurfaceView inside this full-screen overlay, derived from the
+    // on-screen origin of both views (the overlay and surface live in different containers).
+    // Touchscreen passthrough coordinates are converted to SurfaceView-local space before
+    // being handed to the backend; on-screen overlay buttons keep their overlay-local coords.
+    var surfaceOffsetX = 0
+    var surfaceOffsetY = 0
+
+    // SurfaceView content bounds in surface-local pixels (its measured size); touches starting
+    // outside this rect are ignored so the side letterbox bars cannot be clamped into edge taps.
+    var surfaceWidth = 0
+    var surfaceHeight = 0
+
+    // PointerIds whose initial touch landed outside the SurfaceView bounds: never forwarded.
+    private val outsidePointers = HashSet<Int>()
+
+    // PointerIds that were forwarded to the backend and are still pressed. CANCEL must release
+    // all of them so a stuck touch cannot remain on the backend side.
+    private val activePointers = HashSet<Int>()
+
+    private fun surfaceLocalX(event: MotionEvent, pointerIndex: Int): Float =
+        event.getX(pointerIndex) - surfaceOffsetX
+
+    private fun surfaceLocalY(event: MotionEvent, pointerIndex: Int): Float =
+        event.getY(pointerIndex) - surfaceOffsetY
+
+    private fun insideSurface(localX: Float, localY: Float): Boolean =
+        surfaceWidth > 0 && surfaceHeight > 0 &&
+            localX >= 0f && localX < surfaceWidth.toFloat() &&
+            localY >= 0f && localY < surfaceHeight.toFloat()
+
+    private fun clampLocalX(localX: Float): Int =
+        Math.round(localX).coerceIn(0, (surfaceWidth - 1).coerceAtLeast(0))
+
+    private fun clampLocalY(localY: Float): Int =
+        Math.round(localY).coerceIn(0, (surfaceHeight - 1).coerceAtLeast(0))
+
+    // First-few-touch diagnostic: overlay rect / surface rect / delta / raw overlay-local /
+    // converted surface-local. Cleared after a small fixed count; no pixel dump.
+    private var touchDiagLeft = 8
+    private fun logTouchDiag(label: String, pointerId: Int, rawX: Float, rawY: Float,
+                             localX: Float, localY: Float) {
+        if (touchDiagLeft <= 0) return
+        touchDiagLeft--
+        android.util.Log.i(
+            "EdenInput",
+            "$label id=$pointerId overlay=(0,0,${width},${height}) surface=($surfaceOffsetX," +
+                "$surfaceOffsetY,$surfaceWidth,$surfaceHeight) delta=($surfaceOffsetX," +
+                "$surfaceOffsetY) raw=($rawX,$rawY) local=($localX,$localY)"
+        )
+    }
+
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
@@ -275,6 +326,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        android.util.Log.i("EdenInput", "dispatch action=${event.action} shown=${isShown} vis=${visibility} preview=$staticPreviewMode gameless=$gamelessMode edit=$inEditMode enabled=$isEnabled clickable=$isClickable")
         if (staticPreviewMode) {
             return false
         }
@@ -282,6 +334,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     }
 
     override fun onTouch(v: View, event: MotionEvent): Boolean {
+        android.util.Log.i("EdenInput", "onTouch action=${event.action} at=${event.x.toInt()},${event.y.toInt()}")
         if (staticPreviewMode) {
             return false
         }
@@ -369,8 +422,6 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
         }
 
         val pointerIndex = event.actionIndex
-        val xPosition = event.getX(pointerIndex).toInt()
-        val yPosition = event.getY(pointerIndex).toInt()
         val pointerId = event.getPointerId(pointerIndex)
         val motionEvent = event.action and MotionEvent.ACTION_MASK
         val isActionDown =
@@ -380,21 +431,60 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             motionEvent == MotionEvent.ACTION_UP || motionEvent == MotionEvent.ACTION_POINTER_UP
 
         if (isActionDown && !isTouchInputConsumed(pointerId)) {
-            NativeInput.onTouchPressed(pointerId, xPosition.toFloat(), yPosition.toFloat())
+            val rawX = event.getX(pointerIndex)
+            val rawY = event.getY(pointerIndex)
+            val localX = surfaceLocalX(event, pointerIndex)
+            val localY = surfaceLocalY(event, pointerIndex)
+            if (insideSurface(localX, localY)) {
+                outsidePointers.remove(pointerId)
+                activePointers.add(pointerId)
+                logTouchDiag("DOWN", pointerId, rawX, rawY, localX, localY)
+                NativeInput.onTouchPressed(
+                    pointerId,
+                    clampLocalX(localX).toFloat(),
+                    clampLocalY(localY).toFloat()
+                )
+            } else {
+                // Starting in a letterbox bar: do not produce a touch event and do not let
+                // ClipToTouchScreen clamp it to an edge tap.
+                outsidePointers.add(pointerId)
+                logTouchDiag("DROP-BAR", pointerId, rawX, rawY, localX, localY)
+            }
         }
 
         if (isActionMove) {
             for (i in 0 until event.pointerCount) {
                 val fingerId = event.getPointerId(i)
-                if (isTouchInputConsumed(fingerId)) {
+                if (isTouchInputConsumed(fingerId) || outsidePointers.contains(fingerId)) {
                     continue
                 }
-                NativeInput.onTouchMoved(fingerId, event.getX(i), event.getY(i))
+                val localX = surfaceLocalX(event, i)
+                val localY = surfaceLocalY(event, i)
+                // Clamp inside the overlay: a drag leaving the surface into a bar must map to
+                // the edge, not send a negative/out-of-range coordinate to the backend.
+                NativeInput.onTouchMoved(
+                    fingerId,
+                    clampLocalX(localX).toFloat(),
+                    clampLocalY(localY).toFloat()
+                )
             }
         }
 
         if (isActionUp && !isTouchInputConsumed(pointerId)) {
-            NativeInput.onTouchReleased(pointerId)
+            if (outsidePointers.remove(pointerId)) {
+                // Outside-started pointer: never forwarded, so no release either.
+            } else if (activePointers.remove(pointerId)) {
+                NativeInput.onTouchReleased(pointerId)
+            }
+        }
+
+        if (motionEvent == MotionEvent.ACTION_CANCEL) {
+            // Release every forwarded pointer; do not leave a stuck touch on the backend.
+            for (fingerId in activePointers) {
+                NativeInput.onTouchReleased(fingerId)
+            }
+            activePointers.clear()
+            outsidePointers.clear()
         }
 
         return true

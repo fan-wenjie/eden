@@ -112,7 +112,15 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
                     return;
                 }
                 state.attribute.is_connected.Assign(1);
+#ifdef __ANDROID__
+                // The Android motion source reports its own sample interval; fall back to the
+                // fixed 5 ms cadence when it has nothing to say.
+                state.delta_time = hid_state.delta_time != 0
+                                       ? static_cast<s64>(hid_state.delta_time)
+                                       : std::chrono::nanoseconds(5ms).count();
+#else
                 state.delta_time = std::chrono::nanoseconds(5ms).count();
+#endif
                 state.accel = hid_state.accel;
                 state.gyro = hid_state.gyro;
                 state.rotation = hid_state.rotation;

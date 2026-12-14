@@ -1045,6 +1045,21 @@ bool Device::GetSuitability(bool requires_swapchain) {
     FOR_EACH_VK_FEATURE_EXT(FEATURE_EXTENSION);
     FOR_EACH_VK_EXTENSION(EXTENSION);
 
+#if defined(__ANDROID__)
+    // Frames are shared with the frontend process through hardware buffers and file descriptor
+    // backed semaphores, so these extensions have to be enabled even without a swapchain.
+    for (const auto* name : {VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+                             VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+                             VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
+                             VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
+                             VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                             VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME}) {
+        if (supported_extensions.contains(name)) {
+            loaded_extensions.insert(name);
+        }
+    }
+#endif
+
     extensions.depth_stencil_resolve =
         extensions.depth_stencil_resolve &&
         (instance_version >= VK_API_VERSION_1_2 || extensions.create_renderpass2);
@@ -1576,9 +1591,16 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
         graphics_family_sparse_binding =
             (queue_family_properties[*graphics].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     }
+#if defined(__ANDROID__)
+    // The backend has no surface. Alias the graphics family as the present family so the
+    // upstream queue-creation and queue-getter paths stay unchanged; both queues are the same
+    // handle and the family set de-duplicates them.
+    present_family = graphics_family;
+#else
     if (present) {
         present_family = *present;
     }
+#endif
 }
 
 bool Device::TryReserveCustomBorderColorSamplers(size_t count) const {

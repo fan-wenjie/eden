@@ -41,6 +41,10 @@ public:
     ~EmuWindow_Android() = default;
 
     void OnSurfaceChanged(ANativeWindow* surface);
+
+    /// Updates the display extent without a window: the frontend owns the
+    /// window system integration and only reports the size over IPC.
+    void OnSurfaceSizeChanged(u32 width, u32 height);
     void OnFrameDisplayed() override;
 
     void OnTouchPressed(int id, float x, float y);
@@ -59,6 +63,7 @@ private:
 
     void UpdateFrameRateHint();
     void UpdateObservedFrameRate();
+    void ApplySurfaceSize(u32 width, u32 height);
     [[nodiscard]] float GetFrameRateHint() const;
     [[nodiscard]] float GetFrameTimeVerifiedHint() const;
     [[nodiscard]] static float GetPresentedFrameMultiplier();
@@ -69,7 +74,6 @@ private:
 
     std::shared_ptr<Common::DynamicLibrary> m_driver_library;
 
-    bool m_first_frame = false;
     float m_last_frame_rate_hint = -1.0f;
     float m_pending_frame_rate_hint = -1.0f;
     float m_smoothed_present_rate = 0.0f;

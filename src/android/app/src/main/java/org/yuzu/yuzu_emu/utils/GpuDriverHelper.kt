@@ -1,10 +1,13 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 package org.yuzu.yuzu_emu.utils
+
+import org.yuzu.yuzu_emu.Backend
+import org.yuzu.yuzu_emu.backendCall
 
 import android.graphics.SurfaceTexture
 import android.net.Uri
@@ -206,25 +209,27 @@ object GpuDriverHelper {
         return GpuDriverMetadata()
     }
 
-    external fun supportsCustomDriverLoading(): Boolean
+    fun supportsCustomDriverLoading(): Boolean =
+        backendCall(Backend.stub::GpuDriverHelper_supportsCustomDriverLoading)
 
-    external fun getSystemDriverInfo(
+
+    fun getSystemDriverInfo(
         surface: Surface = Surface(SurfaceTexture(true)),
         hookLibPath: String = GpuDriverHelper.hookLibPath!!
-    ): Array<String>?
+    ): Array<String>? {
+        // The surface only existed to reach the GPU driver inside this process;
+        // the backend now reports the driver details itself.
+        return backendCall(Backend.stub::GpuDriverHelper_getSystemDriverInfo, hookLibPath)
+    }
 
-    external fun getGpuModel(
+    fun getGpuModel(
         surface: Surface = Surface(SurfaceTexture(true)),
         hookLibPath: String
-    ): String?
-
-    fun isAdrenoGpu(): Boolean {
-        return try {
-            supportsCustomDriverLoading()
-        } catch (e: Exception) {
-            false
-        }
+    ): String? {
+        return backendCall(Backend.stub::GpuDriverHelper_getGpuModel, hookLibPath)
     }
+
+    fun isAdrenoGpu(): Boolean = supportsCustomDriverLoading()
 
     // Parse the custom driver metadata to retrieve the name.
     val installedCustomDriverData: GpuDriverMetadata

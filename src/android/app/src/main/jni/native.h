@@ -1,22 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
-// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
 
-#include <optional>
-
-#include <android/native_window_jni.h>
-#include "jni/applets/software_keyboard.h"
+#include "applets/software_keyboard.h"
 #include "core/core.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/perf_stats.h"
 #include "frontend_common/content_manager.h"
-#include "jni/emu_window/emu_window.h"
+#include "emu_window/emu_window.h"
 #include "video_core/rasterizer_interface.h"
-
-#pragma once
 
 class EmulationSession final {
 public:
@@ -31,8 +25,7 @@ public:
 
     const EmuWindow_Android& Window() const;
     EmuWindow_Android& Window();
-    ANativeWindow* NativeWindow() const;
-    void SetNativeWindow(ANativeWindow* native_window);
+    void SetDisplaySize(int width, int height);
     void SurfaceChanged();
 
     void InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& custom_driver_dir,
@@ -46,7 +39,6 @@ public:
     void HaltEmulation();
     void RunEmulation();
     void ShutdownEmulation();
-    void RequestDiskShaderCacheReload(u64 program_id);
 
     const Core::PerfStatsResults& PerfStats();
     int ShadersBuilding();
@@ -62,18 +54,18 @@ public:
 
     static void OnEmulationStarted();
 
-    static u64 GetProgramId(JNIEnv* env, jstring jprogramId);
+    static u64 GetProgramId(const std::string& program_id);
 
 private:
     static void LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress, int max);
     static void OnEmulationStopped(Core::SystemResultStatus result);
     static void ChangeProgram(std::size_t program_index);
-    void ReloadDiskShaderCache(u64 program_id);
 
 private:
     // Window management
     std::unique_ptr<EmuWindow_Android> m_window;
-    ANativeWindow* m_native_window{};
+    int m_display_width{};
+    int m_display_height{};
 
     // Core emulation
     Core::System m_system;
@@ -87,7 +79,6 @@ private:
     Common::Android::SoftwareKeyboard::AndroidKeyboard* m_software_keyboard{};
     std::unique_ptr<FileSys::ManualContentProvider> m_manual_provider;
     int m_applet_id{1};
-    std::optional<u64> m_pending_shader_cache_title;
 
     // GPU driver parameters
     std::shared_ptr<Common::DynamicLibrary> m_vulkan_library;
@@ -98,5 +89,4 @@ private:
 
     // Program index for next boot
     std::atomic<s32> m_next_program_index = -1;
-    std::atomic<u64> m_next_program_id = 0;
 };

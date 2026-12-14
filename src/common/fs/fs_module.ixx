@@ -17,7 +17,3 @@ export import :util;
 export import :path_util;
 export import :ryujinx;
 export import :symlink;
-
-#ifdef __ANDROID__
-export import :android;
-#endif

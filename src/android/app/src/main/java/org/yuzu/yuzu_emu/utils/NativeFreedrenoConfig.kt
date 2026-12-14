@@ -3,6 +3,9 @@
 
 package org.yuzu.yuzu_emu.utils
 
+import org.yuzu.yuzu_emu.Backend
+import org.yuzu.yuzu_emu.backendCall
+
 /**
  * Provides access to Freedreno/Turnip driver configuration through JNI bindings.
  *
@@ -16,55 +19,62 @@ package org.yuzu.yuzu_emu.utils
 object NativeFreedrenoConfig {
 
     @Synchronized
-    external fun setFreedrenoBasePath(basePath: String)
+    fun setFreedrenoBasePath(basePath: String) =
+        backendCall(Backend.stub::NativeFreedrenoConfig_setFreedrenoBasePath, basePath)
 
     @Synchronized
-    external fun initializeFreedrenoConfig()
+    fun initializeFreedrenoConfig() =
+        backendCall(Backend.stub::NativeFreedrenoConfig_initializeFreedrenoConfig)
 
     @Synchronized
-    external fun saveFreedrenoConfig()
+    fun saveFreedrenoConfig() =
+        backendCall(Backend.stub::NativeFreedrenoConfig_saveFreedrenoConfig)
 
     @Synchronized
-    external fun reloadFreedrenoConfig()
+    fun reloadFreedrenoConfig() =
+        backendCall(Backend.stub::NativeFreedrenoConfig_reloadFreedrenoConfig)
+
 
     @Synchronized
-    external fun setFreedrenoEnv(varName: String, value: String): Boolean
+    fun setFreedrenoEnv(varName: String, value: String) =
+        backendCall(Backend.stub::NativeFreedrenoConfig_setFreedrenoEnv, varName, value)
 
     @Synchronized
-    external fun getFreedrenoEnv(varName: String): String
+    fun getFreedrenoEnv(varName: String) =
+        backendCall(Backend.stub::NativeFreedrenoConfig_getFreedrenoEnv, varName)
 
     @Synchronized
-    external fun isFreedrenoEnvSet(varName: String): Boolean
+    fun getFreedrenoEnvNames(): Array<String> {
+        val raw = backendCall(Backend.stub::NativeFreedrenoConfig_getFreedrenoEnvNames)
+        if (raw.isEmpty()) {
+            return emptyArray()
+        }
+        return String(raw, Charsets.UTF_8).split("\n").filter { it.isNotEmpty() }.toTypedArray()
+    }
 
     @Synchronized
-    external fun getFreedrenoEnvNames(): Array<String>
+    fun clearFreedrenoEnv(varName: String) =
+        backendCall(Backend.stub::NativeFreedrenoConfig_clearFreedrenoEnv, varName)
 
     @Synchronized
-    external fun clearFreedrenoEnv(varName: String): Boolean
+    fun clearAllFreedrenoEnv() =
+        backendCall(Backend.stub::NativeFreedrenoConfig_clearAllFreedrenoEnv)
 
     @Synchronized
-    external fun clearAllFreedrenoEnv()
+    fun loadPerGameConfig(programId: String) =
+        backendCall(Backend.stub::NativeFreedrenoConfig_loadPerGameConfig, programId)
 
     @Synchronized
-    external fun getFreedrenoEnvSummary(): String
+    fun loadPerGameConfigWithGlobalFallback(programId: String) =
+        backendCall(
+            Backend.stub::NativeFreedrenoConfig_loadPerGameConfigWithGlobalFallback,
+            programId
+        )
 
     @Synchronized
-    external fun setCurrentProgramId(programId: String)
+    fun savePerGameConfig(programId: String) =
+        backendCall(Backend.stub::NativeFreedrenoConfig_savePerGameConfig, programId)
 
-    @Synchronized
-    external fun loadPerGameConfig(programId: String): Boolean
-
-    @Synchronized
-    external fun loadPerGameConfigWithGlobalFallback(programId: String): Boolean
-
-    @Synchronized
-    external fun savePerGameConfig(programId: String): Boolean
-
-    @Synchronized
-    external fun hasPerGameConfig(programId: String): Boolean
-
-    @Synchronized
-    external fun deletePerGameConfig(programId: String): Boolean
 }
 
 /**

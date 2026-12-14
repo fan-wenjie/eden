@@ -282,21 +282,6 @@ if(NOT WIN32)
         TYPE CXX_MODULES FILES signal_chain.ixx)
 endif()
 
-if(ANDROID)
-    target_sources(common PUBLIC
-        fs/fs_android.cpp
-        android/android_common.cpp
-        android/id_cache.cpp)
-
-    target_sources(common PUBLIC FILE_SET common_modules
-        TYPE CXX_MODULES FILES fs/fs_android.ixx
-
-        # common.android
-        android/android_common.ixx
-        android/id_cache.ixx
-        android/android_module.ixx)
-endif()
-
 if(ARCHITECTURE_x86_64)
     target_sources(
         common

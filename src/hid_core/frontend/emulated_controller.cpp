@@ -429,6 +429,9 @@ void EmulatedController::ReloadInput() {
         motion.rotation = emulated_motion.GetRotations();
         motion.euler = emulated_motion.GetEulerAngles();
         motion.orientation = emulated_motion.GetOrientation();
+#ifdef __ANDROID__
+        motion.delta_time = 5'000'000;
+#endif
         motion.is_at_rest = !emulated_motion.IsMoving(motion_sensitivity);
     }
 
@@ -1059,6 +1062,13 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
     motion.rotation = emulated.GetRotations();
     motion.euler = emulated.GetEulerAngles();
     motion.orientation = emulated.GetOrientation();
+#ifdef __ANDROID__
+    // InputCommon reports microseconds; SixAxisSensorState uses nanoseconds.
+    motion.delta_time = raw_status.delta_timestamp == 0
+                            ? 5'000'000
+                            : std::clamp<u64>(raw_status.delta_timestamp, 1'000, 100'000) *
+                                  1000;
+#endif
     motion.is_at_rest = !emulated.IsMoving(motion_sensitivity);
 }
 
@@ -1291,10 +1301,25 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         .type = type,
     };
 
+#ifdef __ANDROID__
+    // Prefer the player's own output device. Only fall back to the Android
+    // overlay path when that device cannot vibrate; this avoids sending the
+    // same rumble twice when a physical controller is assigned.
+    const auto result = output_devices[index]->SetVibration(status);
+    if (result == Common::Input::DriverResult::Success) {
+        return true;
+    }
+    if (output_devices[4] &&
+        output_devices[4]->SetVibration(status) == Common::Input::DriverResult::Success) {
+        return true;
+    }
+    return false;
+#else
     // Send vibrations to Android's input overlay
     output_devices[4]->SetVibration(status);
 
     return output_devices[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+#endif
 }
 
 VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_index) const {

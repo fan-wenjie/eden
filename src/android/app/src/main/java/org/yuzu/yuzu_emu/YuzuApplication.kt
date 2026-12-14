@@ -6,13 +6,21 @@
 
 package org.yuzu.yuzu_emu
 
+import android.app.ActivityManager
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.system.Os
 import org.yuzu.yuzu_emu.features.input.NativeInput
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.system.exitProcess
 import java.security.KeyStore
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -61,6 +69,9 @@ class YuzuApplication : Application() {
         super.onCreate()
         application = this
         documentsTree = DocumentsTree()
+        // The emulator core lives in its own process; it must be started before
+        // anything touches NativeLibrary.
+        startBackend()
         DirectoryInitialization.start()
 
         // Initialize Freedreno config BEFORE loading native library
@@ -76,6 +87,76 @@ class YuzuApplication : Application() {
         ControllerNavigationGlobalHook.install(this)
 
         createNotificationChannels()
+    }
+
+    fun vibrate(milliseconds: Long, amplitude: Int) {
+        if (milliseconds <= 0L || amplitude <= 0) {
+            return
+        }
+
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vibratorManager =
+                getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            val defaultVibrator = vibratorManager.defaultVibrator
+            if (defaultVibrator.hasVibrator() || vibratorManager.vibratorIds.isEmpty()) {
+                defaultVibrator
+            } else {
+                vibratorManager.getVibrator(vibratorManager.vibratorIds.first())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(VIBRATOR_SERVICE) as Vibrator
+        }
+        if (!vibrator.hasVibrator()) {
+            return
+        }
+
+        val duration = milliseconds.coerceIn(1L, 1000L)
+        val effect = if (vibrator.hasAmplitudeControl()) {
+            VibrationEffect.createOneShot(duration, amplitude.coerceIn(1, 255))
+        } else {
+            VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE)
+        }
+        vibrator.vibrate(effect)
+    }
+
+    private fun startBackend() {
+        try {
+            val fd = ParcelFileDescriptor.open(
+                File(applicationInfo.nativeLibraryDir, "libeden.so"),
+                ParcelFileDescriptor.MODE_READ_ONLY
+            )
+            Os.setenv("EDEN_BACKEND_ID", fd.fd.toString(), true)
+            // The backend is fork + fexecve'd from libeden.so, so this reaches it
+            // through environ and bionic preloads libpreload there. Its constructor
+            // reserves the guest address space before the backend's main() runs.
+            Os.setenv(
+                "LD_PRELOAD",
+                "${applicationInfo.nativeLibraryDir}/libpreload.so",
+                true
+            )
+            System.loadLibrary("eden-android")
+            Thread {
+                Backend.initialize(fd).start()
+                NativeLibrary.waitForMainLooper()
+                Backend.initializePresent()
+            }.run {
+                start()
+                join(4000)
+                if (!isAlive) {
+                    return@startBackend
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        exit()
+    }
+
+    fun exit() {
+        (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)
+            .appTasks.forEach { it.finishAndRemoveTask() }
+        exitProcess(-1)
     }
 
     companion object {

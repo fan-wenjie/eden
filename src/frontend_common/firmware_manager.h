@@ -28,12 +28,25 @@ enum KeyInstallResult {
 };
 
 /**
+ * @brief Frontend hooks used when the keys file lives behind an Android content URI.
+ *
+ * The IPC backend has no JVM, so it cannot resolve content URIs itself. The
+ * Android frontend supplies these two operations through FrontendClient.
+ */
+struct KeyFileCallbacks {
+    std::string (*get_extension)(const std::string& source);
+    bool (*copy_to_storage)(const std::string& source, const std::string& destdir);
+};
+
+/**
  * @brief Installs any arbitrary set of keys for the emulator.
  * @param location Where the keys are located.
  * @param expected_extension What extension the file should have.
+ * @param callbacks Android-only frontend hooks; nullptr on desktop.
  * @return A result code for the operation.
  */
-KeyInstallResult InstallKeys(std::string location, std::string expected_extension);
+KeyInstallResult InstallKeys(std::string location, std::string expected_extension,
+                             const KeyFileCallbacks* callbacks = nullptr);
 
 /**
  * \brief Check if the specified program requires firmware to run properly.

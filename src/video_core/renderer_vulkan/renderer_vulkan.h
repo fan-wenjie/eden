@@ -16,11 +16,13 @@
 #include "video_core/renderer_vulkan/present/frame_gen.h"
 #endif
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
-#include "video_core/renderer_vulkan/vk_present_manager.h"
+#include "video_core/renderer_vulkan/vk_present_manager_platform.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
+#if !defined(__ANDROID__)
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#endif
 #include "video_core/renderer_vulkan/vk_turbo_mode.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -96,7 +98,9 @@ private:
     MemoryAllocator memory_allocator;
     StateTracker state_tracker;
     Scheduler scheduler;
+#if !defined(__ANDROID__)
     Swapchain swapchain;
+#endif
     PresentManager present_manager;
     BlitScreen blit_swapchain;
     BlitScreen blit_capture;
@@ -107,7 +111,7 @@ private:
 #endif
     std::optional<TurboMode> turbo_mode;
 
-    Frame applet_frame;
+    Frame applet_frame{};
 };
 
 } // namespace Vulkan

@@ -9,8 +9,12 @@
 -keep class org.ini4j.spi.IniBuilder
 -keep class org.ini4j.spi.IniFormatter
 
--keep class org.libsdl.app.** { *; }
--keepclassmembers class org.libsdl.app.** { *; }
+# The IPC binder resolves message fields by name from C++ (jni/ipc_transport.h), so the lite
+# messages and their fields must survive shrinking even though no Kotlin code reads them.
+-keep class org.yuzu.yuzu_emu.ipc.** { *; }
+
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { <fields>; }
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite$Builder { <fields>; }
 
 # Suppress warnings for R8
 -dontwarn org.bouncycastle.jsse.BCSSLParameters

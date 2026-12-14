@@ -10,6 +10,10 @@ module;
 
 #include "common/logging.h"
 
+#ifdef __ANDROID__
+#include "common/fs/fs_android.h"
+#endif
+
 module common.fs;
 
 import common.types;
@@ -17,10 +21,6 @@ import common.types;
 import :file;
 import :fs;
 import :path_util;
-
-#ifdef __ANDROID__
-import :android;
-#endif
 
 namespace Common::FS {
 

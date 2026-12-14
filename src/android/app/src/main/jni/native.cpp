@@ -1,16 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
-// SPDX-License-Identifier: GPL-2.0-or-later
-
 #define VMA_IMPLEMENTATION
 #include "video_core/vulkan_common/vma.h"
 
 #include <codecvt>
+#include <format>
 #include <cstdio>
 #include <cstring>
-#include <format>
 #include <locale>
 #include <map>
 #include <set>
@@ -29,18 +26,14 @@
 #endif
 
 #include <android/api-level.h>
-#include <android/native_window_jni.h>
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <media/NdkImageReader.h>
 #include <core/file_sys/patch_manager.h>
 #include <core/file_sys/savedata_factory.h>
 #include <core/loader/nro.h>
 #include <frontend_common/content_manager.h>
-#include <jni.h>
 
-extern "C" {
-#include <libavcodec/jni.h>
-}
-
-#include "jni/multiplayer/multiplayer.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "core/play_time_manager.h"
@@ -54,11 +47,9 @@ extern "C" {
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/nca_metadata.h"
-#include "core/file_sys/romfs.h"
 #include "core/file_sys/submission_package.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/file_sys/vfs/vfs_real.h"
-#include "core/memory/dmnt_cheat_types.h"
 #include "core/frontend/applets/cabinet.h"
 #include "core/frontend/applets/controller.h"
 #include "core/frontend/applets/error.h"
@@ -67,8 +58,6 @@ extern "C" {
 #include "core/frontend/applets/profile_select.h"
 #include "core/frontend/applets/software_keyboard.h"
 #include "core/frontend/applets/web_browser.h"
-#include "jni/applets/web_browser.h"
-#include "core/file_sys/common_funcs.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/am/frontend/applets.h"
 #include "core/hle/service/filesystem/filesystem.h"
@@ -76,48 +65,48 @@ extern "C" {
 #include "core/loader/loader.h"
 #include "frontend_common/config.h"
 #include "frontend_common/firmware_manager.h"
+#ifdef ENABLE_UPDATE_CHECKER
+#include "frontend_common/update_checker.h"
+#endif
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
 #include "input_common/drivers/virtual_amiibo.h"
-#include "jni/native.h"
-#include "video_core/frame_gen/lossless_dll.h"
+#include "input_common/drivers/tas_input.h"
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
+#include "jni/present/present_backend.h"
+extern int g_present_fd;
 #include "video_core/capture.h"
 #include "video_core/textures/decoders.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_surface.h"
 #include "video_core/shader_notify.h"
+#include "binder.h"
+#include "frontend_client.h"
+#include "multiplayer.h"
+#include "native.h"
 
-#ifdef ENABLE_UPDATE_CHECKER
-#include "frontend_common/update_checker.h"
-#endif
-
-#ifdef ENABLE_WEB_SERVICE
-import web_service;
-#endif
-
-import common.thread;
-import common.uuid;
-import common.fs;
 import common;
-import common.settings;
+import common.fs;
 import common.scm;
-import common.android;
+import common.settings;
+import common.thread;
 
 import network;
 
 #define jconst [[maybe_unused]] const auto
 #define jauto [[maybe_unused]] auto
 
+using IBackendPatch = NativePatch;
+
 static EmulationSession s_instance;
 
-//Abdroid Multiplayer which can be initialized with parameters
+// Android Multiplayer which can be initialized with parameters
 std::unique_ptr<AndroidMultiplayer> multiplayer{nullptr};
 std::shared_ptr<Core::AnnounceMultiplayerSession> announce_multiplayer_session;
 
-//Power Status default values
+// Power Status default values
 std::atomic<int> g_battery_percentage = {100};
 std::atomic<bool> g_is_charging = {false};
 std::atomic<bool> g_has_battery = {true};
@@ -157,12 +146,17 @@ EmuWindow_Android& EmulationSession::Window() {
     return *m_window;
 }
 
-ANativeWindow* EmulationSession::NativeWindow() const {
-    return m_native_window;
-}
-
-void EmulationSession::SetNativeWindow(ANativeWindow* native_window) {
-    m_native_window = native_window;
+void EmulationSession::SetDisplaySize(int width, int height) {
+    // The backend renders into shared AHardwareBuffers; window system
+    // integration lives in the frontend process, so only the extent travels.
+    if (width > 0 && height > 0) {
+        m_display_width = width;
+        m_display_height = height;
+        if (m_window) {
+            m_window->OnSurfaceSizeChanged(static_cast<u32>(width),
+                                           static_cast<u32>(height));
+        }
+    }
 }
 
 void EmulationSession::InitializeGpuDriver(const std::string& hook_lib_dir,
@@ -187,10 +181,26 @@ void EmulationSession::InitializeGpuDriver(const std::string& hook_lib_dir,
             custom_driver_dir.c_str(), custom_driver_name.c_str(), file_redirect_dir_, nullptr);
     }
 
+    // Try to load the system loader directly first. The IPC backend runs as a
+    // freshly exec'ed process rather than inside the app's zygote/classloader
+    // namespace, so adrenotools' namespace magic can fail; a plain dlopen of
+    // the public loader keeps the system driver usable in that case.
+    if (!handle) {
+        handle = dlopen("libvulkan.so", RTLD_NOW);
+        if (handle == nullptr) {
+            const char* err = dlerror();
+            LOG_ERROR(Render_Vulkan, "dlopen(libvulkan.so) failed: {}", err ? err : "unknown");
+        }
+    }
+
     // Try to load the system driver.
     if (!handle) {
         handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hook_lib_dir.c_str(),
                                             nullptr, nullptr, file_redirect_dir_, nullptr);
+        if (handle == nullptr) {
+            LOG_ERROR(Render_Vulkan, "adrenotools system driver load failed (hook_lib_dir={})",
+                      hook_lib_dir);
+        }
     }
 
     m_vulkan_library = std::make_shared<Common::DynamicLibrary>(handle);
@@ -220,11 +230,19 @@ void EmulationSession::SurfaceChanged() {
     if (!IsRunning()) {
         return;
     }
-    m_window->OnSurfaceChanged(m_native_window);
+    if (m_window && m_display_width > 0 && m_display_height > 0) {
+        m_window->OnSurfaceSizeChanged(static_cast<u32>(m_display_width),
+                                       static_cast<u32>(m_display_height));
+    }
 }
 
 void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) {
-    const auto file = m_system.GetFilesystem()->OpenFile(filepath, FileSys::OpenMode::Read);
+    const auto vfs = m_system.GetFilesystem();
+    if (!vfs || !m_manual_provider) {
+        return;
+    }
+
+    const auto file = vfs->OpenFile(filepath, FileSys::OpenMode::Read);
     if (!file) {
         return;
     }
@@ -290,12 +308,24 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
                                                                const bool frontend_initiated) {
     std::scoped_lock lock(m_mutex);
 
+    // Fallback: make sure a loader is present even if the frontend never called
+    // initializeGpuDriver (e.g. the SAF/IPC only path).
+    if (!m_vulkan_library) {
+        m_vulkan_library = std::make_shared<Common::DynamicLibrary>("libvulkan.so");
+        if (!m_vulkan_library->IsOpen()) {
+            LOG_ERROR(Render_Vulkan, "Fallback DynamicLibrary(libvulkan.so) failed");
+        }
+    }
+
     // Create the render window.
-    m_window = std::make_unique<EmuWindow_Android>(m_native_window, m_vulkan_library);
+    m_window = std::make_unique<EmuWindow_Android>(nullptr, m_vulkan_library);
+    if (m_display_width > 0 && m_display_height > 0) {
+        m_window->OnSurfaceSizeChanged(static_cast<u32>(m_display_width),
+                                       static_cast<u32>(m_display_height));
+    }
 
     // Initialize system.
     jauto android_keyboard = std::make_unique<Common::Android::SoftwareKeyboard::AndroidKeyboard>();
-    jauto android_webapplet = std::make_unique<Common::Android::WebBrowser::AndroidWebBrowser>();
     m_software_keyboard = android_keyboard.get();
     m_system.SetShuttingDown(false);
     m_system.ApplySettings();
@@ -310,7 +340,7 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
         nullptr,                     // Photo Viewer
         nullptr,                     // Profile Selector
         std::move(android_keyboard), // Software Keyboard
-        std::move(android_webapplet),// Web Browser
+        nullptr,                     // Web Browser
         nullptr,                     // Net Connect
     });
 
@@ -318,23 +348,11 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     ConfigureFilesystemProvider(filepath);
 
     // Load the ROM.
-    const u64 previous_program_id =
-        program_index != 0 && m_next_program_id.load() >
-                                  static_cast<u64>(Service::AM::AppletProgramId::MaxProgramId)
-            ? m_next_program_id.load()
-            : 0;
-
     Service::AM::FrontendAppletParameters params{
-        .program_id = previous_program_id,
         .applet_id = static_cast<Service::AM::AppletId>(m_applet_id),
         .launch_type = frontend_initiated ? Service::AM::LaunchType::FrontendInitiated
                                           : Service::AM::LaunchType::ApplicationInitiated,
         .program_index = static_cast<s32>(program_index),
-        .previous_program_index =
-            previous_program_id != 0
-                ? static_cast<s32>(previous_program_id -
-                                   FileSys::GetBaseTitleID(previous_program_id))
-                : -1,
     };
 
     m_load_result = m_system.Load(EmulationSession::GetInstance().Window(), filepath, params);
@@ -347,12 +365,8 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     m_system.GetCpuManager().OnGpuReady();
     m_system.RegisterExitCallback([&] { HaltEmulation(); });
 
-    m_system.RegisterApplicationChangedCallback(
-        [&](u64 changed_program_id) { RequestDiskShaderCacheReload(changed_program_id); });
-
     // Register an ExecuteProgram callback such that Core can execute a sub-program
     m_system.RegisterExecuteProgramCallback([&](std::size_t program_index_) {
-        m_next_program_id = m_system.GetApplicationProcessProgramID();
         m_next_program_index = program_index_;
         EmulationSession::GetInstance().HaltEmulation();
     });
@@ -421,9 +435,8 @@ void EmulationSession::RunEmulation() {
         m_system.Renderer().ReadRasterizer()->LoadDiskResources(
             m_system.GetApplicationProcessProgramID(), std::stop_token{}, LoadDiskCacheProgress);
         LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    } else {
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
     }
+
 
     void(m_system.Run());
 
@@ -432,56 +445,18 @@ void EmulationSession::RunEmulation() {
     }
 
     while (true) {
-        std::optional<u64> reload_title;
         {
             [[maybe_unused]] std::unique_lock lock(m_mutex);
-            if (m_cv.wait_for(lock, std::chrono::milliseconds(800), [&]() {
-                    return !m_is_running || m_pending_shader_cache_title.has_value();
-                })) {
-                if (!m_is_running) {
-                    break;
-                }
-                reload_title = std::exchange(m_pending_shader_cache_title, std::nullopt);
+            if (m_cv.wait_for(lock, std::chrono::milliseconds(800),
+                              [&]() { return !m_is_running; })) {
+                // Emulation halted.
+                break;
             }
         }
-
-        if (reload_title.has_value())
-            ReloadDiskShaderCache(*reload_title);
     }
 
     // Reset current applet ID.
     m_applet_id = static_cast<int>(Service::AM::AppletId::Application);
-}
-
-void EmulationSession::RequestDiskShaderCacheReload(u64 program_id) {
-    {
-        std::scoped_lock lock(m_mutex);
-        m_pending_shader_cache_title = program_id;
-    }
-    m_cv.notify_one();
-}
-
-void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
-    if (!Settings::values.use_disk_shader_cache.GetValue())
-        return;
-
-    LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
-
-    const bool was_paused = m_is_paused;
-
-    m_system.Pause();
-    m_system.GPU().WaitForIdle();
-    m_system.GPU().ObtainContext();
-
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    m_system.Renderer().ReadRasterizer()->LoadDiskResources(program_id, std::stop_token{},
-                                                            LoadDiskCacheProgress);
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-
-    m_system.GPU().ReleaseContext();
-
-    if (!was_paused)
-        m_system.Run();
 }
 
 Common::Android::SoftwareKeyboard::AndroidKeyboard* EmulationSession::SoftwareKeyboard() {
@@ -490,35 +465,25 @@ Common::Android::SoftwareKeyboard::AndroidKeyboard* EmulationSession::SoftwareKe
 
 void EmulationSession::LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress,
                                              int max) {
-    JNIEnv* env = Common::Android::GetEnvForThread();
-    env->CallStaticVoidMethod(Common::Android::GetDiskCacheProgressClass(),
-                              Common::Android::GetDiskCacheLoadProgress(), static_cast<jint>(stage),
-                              static_cast<jint>(progress), static_cast<jint>(max));
+    FrontendClient::Instance().DiskShaderCacheProgress_loadProgress(
+        static_cast<int>(stage), progress, max);
 }
 
 void EmulationSession::OnEmulationStarted() {
-    JNIEnv* env = Common::Android::GetEnvForThread();
-    env->CallStaticVoidMethod(Common::Android::GetNativeLibraryClass(),
-                              Common::Android::GetOnEmulationStarted());
+    FrontendClient::Instance().NativeLibrary_onEmulationStarted();
 }
 
 void EmulationSession::OnEmulationStopped(Core::SystemResultStatus result) {
-    JNIEnv* env = Common::Android::GetEnvForThread();
-    env->CallStaticVoidMethod(Common::Android::GetNativeLibraryClass(),
-                              Common::Android::GetOnEmulationStopped(), static_cast<jint>(result));
+    FrontendClient::Instance().NativeLibrary_onEmulationStopped(static_cast<int>(result));
 }
 
 void EmulationSession::ChangeProgram(std::size_t program_index) {
-    JNIEnv* env = Common::Android::GetEnvForThread();
-    env->CallStaticVoidMethod(Common::Android::GetNativeLibraryClass(),
-                              Common::Android::GetOnProgramChanged(),
-                              static_cast<jint>(program_index));
+    FrontendClient::Instance().NativeLibrary_onProgramChanged(static_cast<int>(program_index));
 }
 
-u64 EmulationSession::GetProgramId(JNIEnv* env, jstring jprogramId) {
-    auto program_id_string = Common::Android::GetJString(env, jprogramId);
+u64 EmulationSession::GetProgramId(const std::string& program_id) {
     try {
-        return std::stoull(program_id_string);
+        return std::stoull(program_id);
     } catch (...) {
         return 0;
     }
@@ -612,16 +577,17 @@ constexpr CpuPartInfo s_cpu_list[] = {
     {0x51, 0xc00, "Falkor"},
     {0x51, 0xc01, "Saphira"},
     {0x51, 0x001, "Oryon"},
-    {0x51, 0x002, "Oryon"},
 };
 
-std::string find_cpu_name(u32 vendor, u32 part) {
+const char* find_cpu_name(u32 vendor, u32 part) {
     for (const auto& cpu : s_cpu_list) {
         if (cpu.vendor == vendor && cpu.part == part) {
             return cpu.name;
         }
     }
-    return std::format("Unknown (vendor={:#04x}, part={:#03x})", vendor, part);
+    // Returning nullptr here would be formatted as a C string through
+    // std::format (strlen(nullptr)), which segfaults on unknown parts.
+    return "Unknown";
 }
 
 u64 read_midr_sysfs(u32 cpu_id) {
@@ -655,9 +621,6 @@ std::pair<u32, std::string> get_pretty_cpus() {
     std::string cpus;
 
     if (!core_layout.empty()) {
-        const CpuPartInfo* lowest_part = nullptr;
-        u32 lowest_part_id = 0xFFFFFFFF;
-
         for (const auto& [midr, count] : core_layout) {
             const auto vendor = (midr >> 24) & 0xff;
             const auto part = (midr >> 4) & 0xfff;
@@ -747,442 +710,6 @@ const char* fallback_cpu_detection() {
     return s_result.c_str();
 }
 
-} // namespace
-
-extern "C" {
-jint InitFFmpegOnLoad(JavaVM* vm) {
-    av_jni_set_java_vm(vm, nullptr);
-    return 0;
-}
-}
-
-extern "C" {
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceChanged(JNIEnv* env, jobject instance,
-                                                          [[maybe_unused]] jobject surf) {
-    EmulationSession::GetInstance().SetNativeWindow(ANativeWindow_fromSurface(env, surf));
-    EmulationSession::GetInstance().SurfaceChanged();
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceDestroyed(JNIEnv* env, jobject instance) {
-    if (auto* native_window = EmulationSession::GetInstance().NativeWindow(); native_window) {
-        ANativeWindow_release(native_window);
-    }
-    EmulationSession::GetInstance().SetNativeWindow(nullptr);
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_setAppDirectory(JNIEnv* env, jobject instance,
-                                                           [[maybe_unused]] jstring j_directory) {
-    Common::FS::SetAppDirectory(Common::Android::GetJString(env, j_directory));
-}
-
-int Java_org_yuzu_yuzu_1emu_NativeLibrary_installFileToNand(JNIEnv* env, jobject instance,
-                                                            jstring j_file, jobject jcallback) {
-    auto jlambdaClass = env->GetObjectClass(jcallback);
-    auto jlambdaInvokeMethod = env->GetMethodID(
-        jlambdaClass, "invoke", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    const auto callback = [env, jcallback, jlambdaInvokeMethod](size_t max, size_t progress) {
-        auto jwasCancelled = env->CallObjectMethod(jcallback, jlambdaInvokeMethod,
-                                                   Common::Android::ToJDouble(env, max),
-                                                   Common::Android::ToJDouble(env, progress));
-        return Common::Android::GetJBoolean(env, jwasCancelled);
-    };
-
-    return static_cast<int>(
-        ContentManager::InstallNSP(EmulationSession::GetInstance().System(),
-                                   *EmulationSession::GetInstance().System().GetFilesystem(),
-                                   Common::Android::GetJString(env, j_file), callback));
-}
-
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_doesUpdateMatchProgram(JNIEnv* env, jobject jobj,
-                                                                      jstring jprogramId,
-                                                                      jstring jupdatePath) {
-    const u64 program_id = FileSys::GetBaseTitleID(EmulationSession::GetProgramId(env, jprogramId));
-    std::string updatePath = Common::Android::GetJString(env, jupdatePath);
-    std::shared_ptr<FileSys::NSP> nsp = std::make_shared<FileSys::NSP>(
-        EmulationSession::GetInstance().System().GetFilesystem()->OpenFile(
-            updatePath, FileSys::OpenMode::Read));
-    for (const auto& item : nsp->GetNCAs()) {
-        for (const auto& nca_details : item.second) {
-            if (nca_details.second->GetName().ends_with(".cnmt.nca")) {
-                const auto update_id = FileSys::GetBaseTitleID(nca_details.second->GetTitleId());
-                if (update_id == program_id) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-void JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_initializeGpuDriver(JNIEnv* env,
-                                                                       [[maybe_unused]] jclass clazz,
-                                                                       jstring hook_lib_dir,
-                                                                       jstring custom_driver_dir,
-                                                                       jstring custom_driver_name,
-                                                                       jstring file_redirect_dir) {
-    // Log active Freedreno environment variables
-    const char* tu_debug = getenv("TU_DEBUG");
-    const char* fd_debug = getenv("FD_MESA_DEBUG");
-    const char* ir3_debug = getenv("IR3_SHADER_DEBUG");
-    const char* fd_rd_dump = getenv("FD_RD_DUMP");
-    const char* tu_breadcrumbs = getenv("TU_BREADCRUMBS");
-
-    if (tu_debug || fd_debug || ir3_debug || fd_rd_dump || tu_breadcrumbs) {
-        LOG_INFO(Frontend, "[Freedreno] Initializing GPU driver with configuration:");
-        if (tu_debug) LOG_INFO(Frontend, "[Freedreno]   TU_DEBUG={}", tu_debug);
-        if (fd_debug) LOG_INFO(Frontend, "[Freedreno]   FD_MESA_DEBUG={}", fd_debug);
-        if (ir3_debug) LOG_INFO(Frontend, "[Freedreno]   IR3_SHADER_DEBUG={}", ir3_debug);
-        if (fd_rd_dump) LOG_INFO(Frontend, "[Freedreno]   FD_RD_DUMP={}", fd_rd_dump);
-        if (tu_breadcrumbs) LOG_INFO(Frontend, "[Freedreno]   TU_BREADCRUMBS={}", tu_breadcrumbs);
-    }
-
-    EmulationSession::GetInstance().InitializeGpuDriver(
-        Common::Android::GetJString(env, hook_lib_dir),
-        Common::Android::GetJString(env, custom_driver_dir),
-        Common::Android::GetJString(env, custom_driver_name),
-        Common::Android::GetJString(env, file_redirect_dir));
-}
-
-[[maybe_unused]] static bool CheckKgslPresent() {
-    constexpr auto KgslPath{"/dev/kgsl-3d0"};
-
-    return access(KgslPath, F_OK) == 0;
-}
-
-[[maybe_unused]] bool SupportsCustomDriver() {
-    return android_get_device_api_level() >= 28 && CheckKgslPresent();
-}
-
-jboolean JNICALL Java_org_yuzu_yuzu_1emu_utils_GpuDriverHelper_supportsCustomDriverLoading(
-    JNIEnv* env, jobject instance) {
-#ifdef ARCHITECTURE_arm64
-    // If the KGSL device exists custom drivers can be loaded using adrenotools
-    return SupportsCustomDriver();
-#else
-    return false;
-#endif
-}
-
-jobjectArray Java_org_yuzu_yuzu_1emu_utils_GpuDriverHelper_getSystemDriverInfo(
-    JNIEnv* env, jobject j_obj, jobject j_surf, jstring j_hook_lib_dir) {
-#ifdef ARCHITECTURE_arm64
-    const char* file_redirect_dir_{};
-    int featureFlags{};
-    std::string hook_lib_dir = Common::Android::GetJString(env, j_hook_lib_dir);
-    auto handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hook_lib_dir.c_str(),
-                                             nullptr, nullptr, file_redirect_dir_, nullptr);
-    auto driver_library = std::make_shared<Common::DynamicLibrary>(handle);
-    InputCommon::InputSubsystem input_subsystem;
-    auto window =
-        std::make_unique<EmuWindow_Android>(ANativeWindow_fromSurface(env, j_surf), driver_library);
-
-    Vulkan::vk::InstanceDispatch dld;
-    Vulkan::vk::Instance vk_instance = Vulkan::CreateInstance(
-        *driver_library, dld, VK_API_VERSION_1_1, Core::Frontend::WindowSystemType::Android);
-
-    auto surface = Vulkan::CreateSurface(vk_instance, window->GetWindowInfo());
-
-    auto device = Vulkan::CreateDevice(vk_instance, dld, *surface);
-
-    auto driver_version = device.GetDriverVersion();
-    auto version_string =
-        std::format("{}.{}.{}", VK_API_VERSION_MAJOR(driver_version),
-                    VK_API_VERSION_MINOR(driver_version), VK_API_VERSION_PATCH(driver_version));
-    auto driver_name = device.GetDriverName();
-#else
-    auto driver_version = "1.0.0";
-    auto version_string = "1.1.0"; //Assume lowest Vulkan level
-    auto driver_name = "generic";
-#endif
-    jobjectArray j_driver_info = env->NewObjectArray(2, Common::Android::GetStringClass(), Common::Android::ToJString(env, version_string));
-    env->SetObjectArrayElement(j_driver_info, 1, Common::Android::ToJString(env, driver_name));
-    return j_driver_info;
-}
-
-jstring Java_org_yuzu_yuzu_1emu_utils_GpuDriverHelper_getGpuModel(JNIEnv *env, jobject j_obj, jobject j_surf, jstring j_hook_lib_dir) {
-#ifdef ARCHITECTURE_arm64
-    const char* file_redirect_dir_{};
-    int featureFlags{};
-    std::string hook_lib_dir = Common::Android::GetJString(env, j_hook_lib_dir);
-    auto handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hook_lib_dir.c_str(),
-                                             nullptr, nullptr, file_redirect_dir_, nullptr);
-    auto driver_library = std::make_shared<Common::DynamicLibrary>(handle);
-    InputCommon::InputSubsystem input_subsystem;
-    auto window =
-            std::make_unique<EmuWindow_Android>(ANativeWindow_fromSurface(env, j_surf), driver_library);
-
-    Vulkan::vk::InstanceDispatch dld;
-    Vulkan::vk::Instance vk_instance = Vulkan::CreateInstance(
-            *driver_library, dld, VK_API_VERSION_1_1, Core::Frontend::WindowSystemType::Android);
-
-    auto surface = Vulkan::CreateSurface(vk_instance, window->GetWindowInfo());
-
-    auto device = Vulkan::CreateDevice(vk_instance, dld, *surface);
-
-    const std::string model_name{device.GetModelName()};
-
-    window.release();
-
-    return Common::Android::ToJString(env, model_name);
-#else
-    return Common::Android::ToJString(env, "no-info");
-#endif
-}
-
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_reloadKeys(JNIEnv* env, jclass clazz) {
-    Core::Crypto::KeyManager::Instance().ReloadKeys();
-    return static_cast<jboolean>(Core::Crypto::KeyManager::Instance().AreKeysLoaded());
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_unpauseEmulation(JNIEnv* env, jclass clazz) {
-    EmulationSession::GetInstance().UnPauseEmulation();
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_pauseEmulation(JNIEnv* env, jclass clazz) {
-    EmulationSession::GetInstance().PauseEmulation();
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_stopEmulation(JNIEnv* env, jclass clazz) {
-    EmulationSession::GetInstance().HaltEmulation();
-}
-
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isRunning(JNIEnv* env, jclass clazz) {
-    return static_cast<jboolean>(EmulationSession::GetInstance().IsRunning());
-}
-
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isPaused(JNIEnv* env, jclass clazz) {
-    return static_cast<jboolean>(EmulationSession::GetInstance().IsPaused());
-}
-
-jobjectArray Java_org_yuzu_yuzu_1emu_NativeLibrary_getRuntimeCheats(JNIEnv* env, jclass clazz) {
-    const auto cheats = EmulationSession::GetInstance().System().GetRuntimeCheats();
-    const auto runtime_cheat_class = env->FindClass("org/yuzu/yuzu_emu/NativeLibrary$RuntimeCheat");
-    const auto constructor = env->GetMethodID(runtime_cheat_class, "<init>", "(ILjava/lang/String;ZZII)V");
-    auto result = env->NewObjectArray(static_cast<jsize>(cheats.size()), runtime_cheat_class, nullptr);
-    for (jsize i = 0; i < static_cast<jsize>(cheats.size()); ++i) {
-        const auto& cheat = cheats[i];
-        const auto name = Common::Android::ToJString(env, cheat.name);
-        const auto item = env->NewObject(runtime_cheat_class, constructor, static_cast<jint>(cheat.id), name,
-                                         static_cast<jboolean>(cheat.enabled),
-                                         static_cast<jboolean>(cheat.is_master),
-                                         static_cast<jint>(cheat.type),
-                                         static_cast<jint>(cheat.parent_id));
-        env->SetObjectArrayElement(result, i, item);
-        env->DeleteLocalRef(name);
-        env->DeleteLocalRef(item);
-    }
-    env->DeleteLocalRef(runtime_cheat_class);
-    return result;
-}
-
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_setRuntimeCheatEnabled(JNIEnv* env, jclass clazz,
-                                                                      jint id, jboolean enabled) {
-    return static_cast<jboolean>(EmulationSession::GetInstance().System().SetCheatEnabled(
-        static_cast<u32>(id), static_cast<bool>(enabled)));
-}
-
-jbyteArray Java_org_yuzu_yuzu_1emu_NativeLibrary_getAppletCaptureBuffer(JNIEnv* env, jclass clazz) {
-    using namespace VideoCore::Capture;
-
-    if (!EmulationSession::GetInstance().IsRunning()) {
-        return env->NewByteArray(0);
-    }
-
-    const auto tiled = EmulationSession::GetInstance().System().GPU().GetAppletCaptureBuffer();
-    if (tiled.size() < TiledSize) {
-        return env->NewByteArray(0);
-    }
-
-    std::vector<u8> linear(LinearWidth * LinearHeight * BytesPerPixel);
-    Tegra::Texture::UnswizzleTexture(linear, tiled, BytesPerPixel, LinearWidth, LinearHeight,
-                                     LinearDepth, BlockHeight, BlockDepth);
-
-    auto buffer = env->NewByteArray(static_cast<jsize>(linear.size()));
-    if (!buffer) {
-        return env->NewByteArray(0);
-    }
-
-    env->SetByteArrayRegion(buffer, 0, static_cast<jsize>(linear.size()),
-                            reinterpret_cast<const jbyte*>(linear.data()));
-    return buffer;
-}
-
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_getAppletCaptureWidth(JNIEnv* env, jclass clazz) {
-    return static_cast<jint>(VideoCore::Capture::LinearWidth);
-}
-
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_getAppletCaptureHeight(JNIEnv* env, jclass clazz) {
-    return static_cast<jint>(VideoCore::Capture::LinearHeight);
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_initializeSystem(JNIEnv* env, jclass clazz,
-                                                            jboolean reload) {
-    // Initialize the emulated system.
-    if (!reload) {
-        EmulationSession::GetInstance().System().Initialize();
-    }
-    EmulationSession::GetInstance().InitializeSystem(reload);
-}
-
-jdoubleArray Java_org_yuzu_yuzu_1emu_NativeLibrary_getPerfStats(JNIEnv* env, jclass clazz) {
-    jdoubleArray j_stats = env->NewDoubleArray(4);
-
-    if (EmulationSession::GetInstance().IsRunning()) {
-        jconst results = EmulationSession::GetInstance().PerfStats();
-
-        // Converting the structure into an array makes it easier to pass it to the frontend
-        double stats[4] = {results.system_fps, results.average_game_fps, results.frametime,
-                           results.emulation_speed};
-
-        env->SetDoubleArrayRegion(j_stats, 0, 4, stats);
-    }
-
-    return j_stats;
-}
-
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_getShadersBuilding(JNIEnv* env, jclass clazz) {
-    jint j_shaders = 0;
-
-    if (EmulationSession::GetInstance().IsRunning()) {
-        j_shaders = EmulationSession::GetInstance().ShadersBuilding();
-    }
-
-    return j_shaders;
-}
-
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getCpuBackend(JNIEnv* env, jclass clazz) {
-    if (Settings::IsNceEnabled()) {
-        return Common::Android::ToJString(env, "NCE");
-    }
-
-    return Common::Android::ToJString(env, "JIT");
-}
-
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getGpuDriver(JNIEnv* env, jobject jobj) {
-    return Common::Android::ToJString(
-        env, EmulationSession::GetInstance().System().GPU().Renderer().GetDeviceVendor());
-}
-
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getCpuSummary(JNIEnv* env, jobject /*jobj*/) {
-    get_arm_cpu_name();
-    constexpr const char* CPUINFO_PATH = "/proc/cpuinfo";
-
-    auto trim = [](std::string& s) {
-        const auto start = s.find_first_not_of(" \t\r\n");
-        const auto end = s.find_last_not_of(" \t\r\n");
-        s = (start == std::string::npos) ? "" : s.substr(start, end - start + 1);
-    };
-
-    auto to_lower = [](std::string s) {
-        for (auto& c : s) c = std::tolower(c);
-        return s;
-    };
-
-    try {
-        std::string result;
-        std::pair<u32, std::string> pretty_cpus = get_pretty_cpus();
-        u32 threads = pretty_cpus.first;
-        std::string cpus = pretty_cpus.second;
-
-        std::format_to(std::back_inserter(result), "CPUs: {}\n{} Threads",
-                       cpus, threads);
-
-        FILE* f = std::fopen(CPUINFO_PATH, "r");
-        if (!f) return Common::Android::ToJString(env, result);
-
-        char buf[4096];
-
-        if (f) {
-            std::set<std::string> feature_set;
-            while (std::fgets(buf, sizeof(buf), f)) {
-                std::string line(buf);
-                if (line.find("Features") == 0 || line.find("features") == 0) {
-                    auto pos = line.find(':');
-                    if (pos != std::string::npos) {
-                        std::string feat_line = line.substr(pos + 1);
-                        trim(feat_line);
-
-                        std::istringstream iss(feat_line);
-                        std::string feature;
-                        while (iss >> feature) {
-                            feature_set.insert(to_lower(feature));
-                        }
-                    }
-                }
-            }
-            std::fclose(f);
-
-            bool has_neon = feature_set.count("neon") || feature_set.count("asimd");
-            bool has_fp = feature_set.count("fp") || feature_set.count("vfp");
-            bool has_sve = feature_set.count("sve");
-            bool has_sve2 = feature_set.count("sve2");
-            bool has_crypto = feature_set.count("aes") || feature_set.count("sha1") ||
-                             feature_set.count("sha2") || feature_set.count("pmull");
-            bool has_dotprod = feature_set.count("asimddp") || feature_set.count("dotprod");
-            bool has_i8mm = feature_set.count("i8mm");
-            bool has_bf16 = feature_set.count("bf16");
-            bool has_fp16 = feature_set.count("fphp") || feature_set.count("asimdhp");
-            bool has_atomics = feature_set.count("atomics") || feature_set.count("lse");
-            bool has_lse2 = feature_set.count("uscat");
-            bool has_rcpc = feature_set.count("lrcpc");
-            bool has_rcpc2 = feature_set.count("ilrcpc");
-            bool has_flagm = feature_set.count("flagm");
-            bool has_flagm2 = feature_set.count("flagm2");
-
-            std::string features;
-            if (has_neon || has_fp) {
-                features += "NEON";
-                if (has_dotprod) features += "+DP";
-                if (has_i8mm) features += "+I8MM";
-                if (has_bf16) features += "+BF16";
-                if (has_fp16) features += "+FP16";
-            }
-
-            if (has_sve) {
-                if (!features.empty()) features += " | ";
-                features += "SVE";
-                if (has_sve2) features += "2";
-            }
-
-            if (has_crypto) {
-                if (!features.empty()) features += " | ";
-                features += "Crypto";
-            }
-
-            if (has_atomics) {
-                if (!features.empty()) features += " | ";
-                features += "LSE";
-                if (has_lse2) features += "2";
-            }
-
-            if (has_rcpc) {
-                if (!features.empty()) features += " | ";
-                features += "RCpc";
-                if (has_rcpc2) features += "2";
-            }
-
-            if (has_flagm) {
-                if (!features.empty()) features += " | ";
-                features += "FlagM";
-                if (has_flagm2) features += "2";
-            }
-
-            if (!features.empty()) {
-                result += "\nFeatures: " + features;
-            }
-        }
-
-        std::format_to(std::back_inserter(result), "\nLLVM CPU: {}", fallback_cpu_detection());
-
-        return Common::Android::ToJString(env, result);
-    } catch (...) {
-        return Common::Android::ToJString(env, "Unknown");
-    }
-}
-
-
-namespace {
 constexpr u32 VENDOR_QUALCOMM = 0x5143;
 constexpr u32 VENDOR_ARM = 0x13B5;
 
@@ -1204,51 +731,261 @@ VkPhysicalDeviceProperties GetVulkanDeviceProperties() {
     return physical_device.GetProperties();
 }
 
-bool GetFrameGenerationSupport() {
-    Common::DynamicLibrary library;
-    if (!library.Open("libvulkan.so")) {
-        return false;
-    }
-
-    Vulkan::vk::InstanceDispatch dld;
-    const auto instance = Vulkan::CreateInstance(library, dld, VK_API_VERSION_1_1);
-    const auto physical_devices = instance.EnumeratePhysicalDevices();
-    if (physical_devices.empty()) {
-        return false;
-    }
-
-    const Vulkan::vk::PhysicalDevice physical_device(physical_devices[0], dld);
-
-    VkPhysicalDeviceShaderFloat16Int8Features float16_int8{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-        .pNext = nullptr,
-    };
-    VkPhysicalDeviceVulkanMemoryModelFeatures memory_model{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
-        .pNext = &float16_int8,
-    };
-    VkPhysicalDeviceFeatures2 features{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &memory_model,
-    };
-    physical_device.GetFeatures2(features);
-
-    return memory_model.vulkanMemoryModel == VK_TRUE && float16_int8.shaderFloat16 == VK_TRUE;
-}
 } // namespace
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getVulkanDriverVersion(JNIEnv* env, jobject jobj) {
+[[maybe_unused]] static bool CheckKgslPresent() {
+    constexpr auto KgslPath{"/dev/kgsl-3d0"};
+
+    return access(KgslPath, F_OK) == 0;
+}
+
+[[maybe_unused]] bool SupportsCustomDriver() {
+    return android_get_device_api_level() >= 28 && CheckKgslPresent();
+}
+
+void Binder::NativeLibrary_setAppDirectory(const std::string& directory) {
+    Common::FS::SetAppDirectory(directory);
+    return;
+}
+
+void Binder::NativeLibrary_installFileToNand(const std::string& filename, int32_t* ret) {
+    const auto callback = [](size_t max, size_t progress) {
+        bool value = false;
+        FrontendClient::Instance().NativeLibrary_updateProgress(max, progress, &value);
+        return value;
+    };
+
+    *ret = static_cast<int32_t>(
+        ContentManager::InstallNSP(EmulationSession::GetInstance().System(),
+                                   *EmulationSession::GetInstance().System().GetFilesystem(),
+                                   filename, callback));
+    return;
+}
+
+void Binder::NativeLibrary_doesUpdateMatchProgram(const std::string& programId, const std::string& updatePath, bool* ret) {
+    u64 program_id = EmulationSession::GetProgramId(programId);
+    std::shared_ptr<FileSys::NSP> nsp = std::make_shared<FileSys::NSP>(
+        EmulationSession::GetInstance().System().GetFilesystem()->OpenFile(
+            updatePath, FileSys::OpenMode::Read));
+    for (const auto& item : nsp->GetNCAs()) {
+        for (const auto& nca_details : item.second) {
+            if (nca_details.second->GetName().ends_with(".cnmt.nca")) {
+                auto update_id = nca_details.second->GetTitleId() & ~0xFFFULL;
+                if (update_id == program_id) {
+                    *ret = true;
+                    return;
+                }
+            }
+        }
+    }
+    *ret = false;
+    return;
+}
+
+void Binder::NativeLibrary_initializeGpuDriver(const std::string& hookLibDir, const std::string& customDriverDir, const std::string& customDriverName, const std::string& fileRedirectDir) {
+    // Log active Freedreno environment variables
+    const char* tu_debug = getenv("TU_DEBUG");
+    const char* fd_debug = getenv("FD_MESA_DEBUG");
+    const char* ir3_debug = getenv("IR3_SHADER_DEBUG");
+    const char* fd_rd_dump = getenv("FD_RD_DUMP");
+    const char* tu_breadcrumbs = getenv("TU_BREADCRUMBS");
+
+    if (tu_debug || fd_debug || ir3_debug || fd_rd_dump || tu_breadcrumbs) {
+        LOG_INFO(Frontend, "[Freedreno] Initializing GPU driver with configuration:");
+        if (tu_debug) LOG_INFO(Frontend, "[Freedreno]   TU_DEBUG={}", tu_debug);
+        if (fd_debug) LOG_INFO(Frontend, "[Freedreno]   FD_MESA_DEBUG={}", fd_debug);
+        if (ir3_debug) LOG_INFO(Frontend, "[Freedreno]   IR3_SHADER_DEBUG={}", ir3_debug);
+        if (fd_rd_dump) LOG_INFO(Frontend, "[Freedreno]   FD_RD_DUMP={}", fd_rd_dump);
+        if (tu_breadcrumbs) LOG_INFO(Frontend, "[Freedreno]   TU_BREADCRUMBS={}", tu_breadcrumbs);
+    }
+
+    EmulationSession::GetInstance().InitializeGpuDriver(
+        hookLibDir,
+        customDriverDir,
+        customDriverName,
+        fileRedirectDir);
+    return;
+}
+
+void Binder::NativeLibrary_reloadKeys(bool* ret) {
+    Core::Crypto::KeyManager::Instance().ReloadKeys();
+    *ret = Core::Crypto::KeyManager::Instance().AreKeysLoaded();
+    return;
+}
+
+void Binder::NativeLibrary_initializeSystem(bool reload) {
+    // Initialize the emulated system.
+    if (!reload) {
+        EmulationSession::GetInstance().System().Initialize();
+    }
+    EmulationSession::GetInstance().InitializeSystem(reload);
+    return;
+}
+
+void Binder::NativeLibrary_run(const std::string& path, int32_t programIndex, bool frontendInitiated, int64_t* ret) {
+    volatile std::atomic_flag flag;
+    flag.test_and_set();
+    std::thread thread([=, &flag]() {
+        std::string p(path);
+        FrontendClient::Instance().NativeLibrary_setCurrentThreadName("NativeEmulation", ret);
+        flag.clear(std::memory_order_release);
+        Core::SystemResultStatus result{Core::SystemResultStatus::ErrorUnknown};
+        try {
+            result = RunEmulation(p, programIndex, frontendInitiated);
+        } catch (const std::exception& e) {
+            LOG_CRITICAL(Frontend, "emulation failed: {}", e.what());
+            result = Core::SystemResultStatus::ErrorLoader;
+        } catch (...) {
+            LOG_CRITICAL(Frontend, "emulation failed (unknown exception)");
+            result = Core::SystemResultStatus::ErrorLoader;
+        }
+        if (result != Core::SystemResultStatus::Success) {
+            FrontendClient::Instance().NativeLibrary_exitEmulationActivity(static_cast<int>(result));
+        }
+    });
+    while (flag.test(std::memory_order_acquire));
+    thread.detach();
+    return;
+}
+
+void Binder::NativeLibrary_initializePresent() {
+    if (g_present_fd < 0) {
+        LOG_ERROR(Frontend, "Cannot initialize present: backend present socket is missing");
+        return;
+    }
+    // The backend owns the present socket and its hooks. Only after they are
+    // installed does it ask the frontend to create the Vulkan present threads,
+    // so the frontend cannot race PresentBackend::Start().
+    Vulkan::PresentBackend::Start(g_present_fd);
+    FrontendClient::Instance().NativeLibrary_startPresent();
+}
+
+void Binder::NativeLibrary_surfaceChanged(int32_t width, int32_t height, int32_t format,
+                                          int32_t rotation, bool valid, int64_t surface_id) {
+    if (!valid || width <= 0 || height <= 0) {
+        EmulationSession::GetInstance().SetDisplaySize(0, 0);
+        EmulationSession::GetInstance().SurfaceChanged();
+        return;
+    }
+    EmulationSession::GetInstance().SetDisplaySize(width, height);
+    EmulationSession::GetInstance().SurfaceChanged();
+    return;
+}
+
+void Binder::NativeLibrary_surfaceDestroyed() {
+    EmulationSession::GetInstance().SetDisplaySize(0, 0);
+    EmulationSession::GetInstance().SurfaceChanged();
+    return;
+}
+
+void Binder::NativeLibrary_getAppletCaptureBuffer(std::vector<uint8_t>* ret) {
+    using namespace VideoCore::Capture;
+
+    *ret = std::vector<uint8_t>();
+    if (!EmulationSession::GetInstance().IsRunning()) {
+        return;
+    }
+
+    const auto tiled = EmulationSession::GetInstance().System().GPU().GetAppletCaptureBuffer();
+    if (tiled.size() < TiledSize) {
+        return;
+    }
+
+    std::vector<u8> linear(LinearWidth * LinearHeight * BytesPerPixel);
+    Tegra::Texture::UnswizzleTexture(linear, tiled, BytesPerPixel, LinearWidth, LinearHeight,
+                                     LinearDepth, BlockHeight, BlockDepth);
+
+    *ret = std::move(linear);
+    return;
+}
+
+void Binder::NativeLibrary_getAppletCaptureWidth(int32_t* ret) {
+    *ret = static_cast<int32_t>(VideoCore::Capture::LinearWidth);
+    return;
+}
+
+void Binder::NativeLibrary_getAppletCaptureHeight(int32_t* ret) {
+    *ret = static_cast<int32_t>(VideoCore::Capture::LinearHeight);
+    return;
+}
+
+void Binder::NativeLibrary_unpauseEmulation() {
+    EmulationSession::GetInstance().UnPauseEmulation();
+    return;
+}
+
+void Binder::NativeLibrary_pauseEmulation() {
+    EmulationSession::GetInstance().PauseEmulation();
+    return;
+}
+
+void Binder::NativeLibrary_stopEmulation() {
+    EmulationSession::GetInstance().HaltEmulation();
+    return;
+}
+
+void Binder::NativeLibrary_isRunning(bool* ret) {
+    *ret = EmulationSession::GetInstance().IsRunning();
+    return;
+}
+
+void Binder::NativeLibrary_isPaused(bool* ret) {
+    *ret = EmulationSession::GetInstance().IsPaused();
+    return;
+}
+
+void Binder::NativeLibrary_getPerfStats(std::vector<double>* ret) {
+    *ret = std::vector<double>(4);
+
+    if (EmulationSession::GetInstance().IsRunning()) {
+        jconst results = EmulationSession::GetInstance().PerfStats();
+
+        // Converting the structure into an array makes it easier to pass it to the frontend
+        (*ret)[0] = results.system_fps;
+        (*ret)[1] = results.average_game_fps;
+        (*ret)[2] = results.frametime;
+        (*ret)[3] = results.emulation_speed;
+    }
+    return;
+}
+
+void Binder::NativeLibrary_getShadersBuilding(int32_t* ret) {
+    *ret = 0;
+
+    if (EmulationSession::GetInstance().IsRunning()) {
+        *ret = EmulationSession::GetInstance().ShadersBuilding();
+    }
+    return;
+}
+
+void Binder::NativeLibrary_getCpuBackend(std::string* ret) {
+    if (Settings::IsNceEnabled()) {
+        *ret = "NCE";
+    } else {
+        *ret = "JIT";
+    }
+    return;
+}
+
+void Binder::NativeLibrary_getGpuDriver(std::string* ret) {
+    *ret = EmulationSession::GetInstance().System().GPU().Renderer().GetDeviceVendor();
+    return;
+}
+
+void Binder::NativeLibrary_getVulkanDriverVersion(std::string* ret) {
     try {
         const auto props = GetVulkanDeviceProperties();
         if (props.deviceID == 0) {
-            return Common::Android::ToJString(env, "N/A");
+            *ret = "N/A";
+            return;
         }
 
         const u32 driver_version = props.driverVersion;
         const u32 vendor_id = props.vendorID;
 
         if (driver_version == 0) {
-            return Common::Android::ToJString(env, "N/A");
+            *ret = "N/A";
+            return;
         }
 
         std::string version_str;
@@ -1280,17 +1017,19 @@ jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getVulkanDriverVersion(JNIEnv* env
             version_str = std::format("{}.{}.{}", major, minor, patch);
         }
 
-        return Common::Android::ToJString(env, version_str);
+        *ret = version_str;
     } catch (...) {
-        return Common::Android::ToJString(env, "N/A");
+        *ret = "N/A";
     }
+    return;
 }
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getVulkanApiVersion(JNIEnv* env, jobject jobj) {
+void Binder::NativeLibrary_getVulkanApiVersion(std::string* ret) {
     try {
         const auto props = GetVulkanDeviceProperties();
         if (props.deviceID == 0) {
-            return Common::Android::ToJString(env, "N/A");
+            *ret = "N/A";
+            return;
         }
 
         const u32 api_version = props.apiVersion;
@@ -1300,226 +1039,297 @@ jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getVulkanApiVersion(JNIEnv* env, j
         const u32 variant = VK_API_VERSION_VARIANT(api_version);
 
         // Include variant if non-zero (rare on Android)
-        const std::string version_str = variant > 0
+        *ret = variant > 0
             ? std::format("{}.{}.{}.{}", variant, major, minor, patch)
             : std::format("{}.{}.{}", major, minor, patch);
-
-        return Common::Android::ToJString(env, version_str);
     } catch (...) {
-        return Common::Android::ToJString(env, "N/A");
+        *ret = "N/A";
     }
+    return;
 }
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_supportsFrameGeneration(JNIEnv* env, jobject jobj) {
-    try {
-        return static_cast<jboolean>(GetFrameGenerationSupport());
-    } catch (...) {
-        return static_cast<jboolean>(false);
-    }
-}
-
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getGpuModel(JNIEnv* env, jobject jobj) {
+void Binder::NativeLibrary_getGpuModel(std::string* ret) {
     const auto props = GetVulkanDeviceProperties();
     if (props.deviceID == 0) {
-        return Common::Android::ToJString(env, "Unknown");
+        *ret = "Unknown";
+        return;
     }
 
-    return Common::Android::ToJString(env, props.deviceName);
+    *ret = props.deviceName;
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_applySettings(JNIEnv* env, jobject jobj) {
+void Binder::NativeLibrary_getCpuSummary(std::string* ret) {
+    get_arm_cpu_name();
+    constexpr const char* CPUINFO_PATH = "/proc/cpuinfo";
+
+    auto trim = [](std::string& s) {
+        const auto start = s.find_first_not_of(" \t\r\n");
+        const auto end = s.find_last_not_of(" \t\r\n");
+        s = (start == std::string::npos) ? "" : s.substr(start, end - start + 1);
+    };
+
+    auto to_lower = [](std::string s) {
+        for (auto& c : s) c = std::tolower(c);
+        return s;
+    };
+
+    try {
+        std::string result;
+        std::pair<u32, std::string> pretty_cpus = get_pretty_cpus();
+        u32 threads = pretty_cpus.first;
+        std::string cpus = pretty_cpus.second;
+
+        std::format_to(std::back_inserter(result), "CPUs: {}\n{} Threads",
+                       cpus, threads);
+
+        FILE* f = std::fopen(CPUINFO_PATH, "r");
+        if (!f) {
+            *ret = result;
+            return;
+        }
+
+        char buf[512];
+
+        if (f) {
+            std::set<std::string> feature_set;
+            while (std::fgets(buf, sizeof(buf), f)) {
+                std::string line(buf);
+                if (line.find("Features") == 0 || line.find("features") == 0) {
+                    auto pos = line.find(':');
+                    if (pos != std::string::npos) {
+                        std::string feat_line = line.substr(pos + 1);
+                        trim(feat_line);
+
+                        std::istringstream iss(feat_line);
+                        std::string feature;
+                        while (iss >> feature) {
+                            feature_set.insert(to_lower(feature));
+                        }
+                    }
+                }
+            }
+            std::fclose(f);
+
+            bool has_neon = feature_set.count("neon") || feature_set.count("asimd");
+            bool has_fp = feature_set.count("fp") || feature_set.count("vfp");
+            bool has_sve = feature_set.count("sve");
+            bool has_sve2 = feature_set.count("sve2");
+            bool has_crypto = feature_set.count("aes") || feature_set.count("sha1") ||
+                             feature_set.count("sha2") || feature_set.count("pmull");
+            bool has_dotprod = feature_set.count("asimddp") || feature_set.count("dotprod");
+            bool has_i8mm = feature_set.count("i8mm");
+            bool has_bf16 = feature_set.count("bf16");
+            bool has_atomics = feature_set.count("atomics") || feature_set.count("lse");
+
+            std::string features;
+            if (has_neon || has_fp) {
+                features += "NEON";
+                if (has_dotprod) features += "+DP";
+                if (has_i8mm) features += "+I8MM";
+                if (has_bf16) features += "+BF16";
+            }
+
+            if (has_sve) {
+                if (!features.empty()) features += " | ";
+                features += "SVE";
+                if (has_sve2) features += "2";
+            }
+
+            if (has_crypto) {
+                if (!features.empty()) features += " | ";
+                features += "Crypto";
+            }
+
+            if (has_atomics) {
+                if (!features.empty()) features += " | ";
+                features += "LSE";
+            }
+
+            if (!features.empty()) {
+                result += "\nFeatures: " + features;
+            }
+        }
+
+        std::format_to(std::back_inserter(result), "\nLLVM CPU: {}", fallback_cpu_detection());
+
+        *ret = result;
+    } catch (...) {
+        *ret = "Unknown";
+    }
+    return;
+}
+
+void Binder::NativeLibrary_applySettings() {
     EmulationSession::GetInstance().System().ApplySettings();
     EmulationSession::GetInstance().System().HIDCore().ReloadInputDevices();
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_logSettings(JNIEnv* env, jobject jobj) {
+void Binder::NativeLibrary_logSettings() {
     Settings::LogSettings();
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_refreshThreadPolicies(JNIEnv* env, jobject jobj) {
-    Common::RefreshThreadPolicies();
-}
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_GetDebugKnobAt(JNIEnv* env, jobject jobj, jint index) {
-    return static_cast<jboolean>(Settings::GetDebugKnobAt(static_cast<u8>(index)));
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_setTurboSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
-    if (enabled) {
-        Settings::values.use_speed_limit.SetValue(true);
-        Settings::SetSpeedMode(Settings::SpeedMode::Turbo);
-    } else {
-        Settings::SetSpeedMode(Settings::SpeedMode::Standard);
+void Binder::NativeLibrary_checkForUpdate(std::vector<std::string>* ret) {
+    *ret = std::vector<std::string>();
+#ifdef ENABLE_UPDATE_CHECKER
+    std::optional<Common::Net::Release> release = UpdateChecker::GetUpdate();
+    if (!release) {
+        return;
     }
-}
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_setSlowSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
-    if (enabled) {
-        Settings::values.use_speed_limit.SetValue(true);
-        Settings::SetSpeedMode(Settings::SpeedMode::Slow);
-    } else {
-        Settings::SetSpeedMode(Settings::SpeedMode::Standard);
+    LOG_DEBUG(Frontend, "Tag: {}", release->tag);
+    LOG_DEBUG(Frontend, "Title: {}", release->title);
+    LOG_DEBUG(Frontend, "Body: {}", release->body);
+    LOG_DEBUG(Frontend, "Url: {}", release->html_url);
+
+    ret->push_back(release->tag);
+    ret->push_back(release->title);
+    ret->push_back(release->body);
+    ret->push_back(release->html_url);
+
+    // Android *should* only ever define a single asset.
+    // If not, something has gone wrong, but the Kotlin side can handle it.
+    const auto assets = release->GetPlatformAssets();
+    for (const Common::Net::Asset& a : assets) {
+        ret->push_back(a.path);
     }
+#endif
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_setStandardSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
-    Settings::values.use_speed_limit.SetValue(enabled);
-    if (enabled) {
-        Settings::SetSpeedMode(Settings::SpeedMode::Standard);
-    }
+void Binder::NativeLibrary_isUpdateCheckerEnabled(bool* ret) {
+#ifdef ENABLE_UPDATE_CHECKER
+    *ret = true;
+#else
+    *ret = false;
+#endif
+    return;
 }
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isTurboMode(JNIEnv *env, jobject jobj) {
-    return Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Turbo;
+void Binder::NativeLibrary_getBuildVersion(std::string* ret) {
+    *ret = Common::g_build_version;
+    return;
 }
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isSlowMode(JNIEnv *env, jobject jobj) {
-    return Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Slow;
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_run(JNIEnv* env, jobject jobj, jstring j_path,
-                                               jint j_program_index,
-                                               jboolean j_frontend_initiated) {
-    const std::string path = Common::Android::GetJString(env, j_path);
-
-    const Core::SystemResultStatus result{
-        RunEmulation(path, j_program_index, j_frontend_initiated)};
-    if (result != Core::SystemResultStatus::Success) {
-        env->CallStaticVoidMethod(Common::Android::GetNativeLibraryClass(),
-                                  Common::Android::GetExitEmulationActivity(),
-                                  static_cast<int>(result));
-    }
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_logDeviceInfo(JNIEnv* env, jclass clazz) {
-    LOG_INFO(Frontend, "eden Version: {}-{}", std::string_view{Common::g_scm_branch}, std::string_view{Common::g_scm_desc});
+void Binder::NativeLibrary_logDeviceInfo() {
+    LOG_INFO(Frontend, "eden Version: {}-{}", std::string_view{Common::g_scm_branch},
+             std::string_view{Common::g_scm_desc});
     LOG_INFO(Frontend, "Host OS: Android API level {}", android_get_device_api_level());
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_submitInlineKeyboardText(JNIEnv* env, jclass clazz,
-                                                                    jstring j_text) {
-    const std::u16string input = Common::UTF8ToUTF16(Common::Android::GetJString(env, j_text));
+void Binder::NativeLibrary_submitInlineKeyboardText(const std::string& text) {
+    const std::u16string input = Common::UTF8ToUTF16(text);
     EmulationSession::GetInstance().SoftwareKeyboard()->SubmitInlineKeyboardText(input);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_submitInlineKeyboardInput(JNIEnv* env, jclass clazz,
-                                                                     jint j_key_code) {
-    EmulationSession::GetInstance().SoftwareKeyboard()->SubmitInlineKeyboardInput(j_key_code);
+void Binder::NativeLibrary_submitInlineKeyboardInput(int32_t key_code) {
+    EmulationSession::GetInstance().SoftwareKeyboard()->SubmitInlineKeyboardInput(key_code);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_initializeEmptyUserDirectory(JNIEnv* env,
-                                                                        jobject instance) {
-    const auto nand_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir);
-    auto vfs_nand_dir = EmulationSession::GetInstance().System().GetFilesystem()->OpenDirectory(
-        Common::FS::PathToUTF8String(nand_dir), FileSys::OpenMode::Read);
-
-    const auto user_id = EmulationSession::GetInstance().System().GetProfileManager().GetUser(
-        static_cast<std::size_t>(0));
-    ASSERT(user_id);
-
-    const auto user_save_data_path = FileSys::SaveDataFactory::GetFullPath(
-        {}, vfs_nand_dir, FileSys::SaveDataSpaceId::User, FileSys::SaveDataType::Account, 1,
-        user_id->AsU128(), 0);
-
-    const auto full_path = Common::FS::ConcatPathSafe(nand_dir, user_save_data_path);
-    if (!Common::FS::CreateParentDirs(full_path)) {
-        LOG_WARNING(Frontend, "Failed to create full path of the default user's save directory");
-    }
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerInit(JNIEnv* env, jobject obj) {
+void Binder::NativeLibrary_playTimeManagerInit() {
     // for some reason the full user directory isnt initialized in Android, so we need to create it
     const auto play_time_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::PlayTimeDir);
-    if (!Common::FS::IsDir(play_time_dir) && !Common::FS::CreateDir(play_time_dir))
+    if (!Common::FS::IsDir(play_time_dir) && !Common::FS::CreateDir(play_time_dir)) {
         LOG_WARNING(Frontend, "Failed to create play time directory");
+    }
 
     play_time_manager = std::make_unique<PlayTime::PlayTimeManager>();
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerStart(JNIEnv* env, jobject obj) {
+void Binder::NativeLibrary_playTimeManagerStart() {
     if (play_time_manager) {
         play_time_manager->SetProgramId(EmulationSession::GetInstance().System().GetApplicationProcessProgramID());
         play_time_manager->Start();
     }
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerStop(JNIEnv* env, jobject obj) {
-    if (play_time_manager)
+void Binder::NativeLibrary_playTimeManagerStop() {
+    if (play_time_manager) {
         play_time_manager->Stop();
-}
-
-jlong Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerGetPlayTime(JNIEnv* env, jobject obj, jstring jprogramId) {
-    if (play_time_manager) {
-        u64 program_id = EmulationSession::GetProgramId(env, jprogramId);
-        return play_time_manager->GetPlayTime(program_id);
     }
-    return 0UL;
+    return;
 }
 
-jlong Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerGetCurrentTitleId(JNIEnv* env,
-                                                                             jobject obj) {
-    return EmulationSession::GetInstance().System().GetApplicationProcessProgramID();
-}
-
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerResetProgramPlayTime(JNIEnv* env, jobject obj,
-                                                                jstring jprogramId) {
+void Binder::NativeLibrary_playTimeManagerGetPlayTime(const std::string& programId, int64_t* ret) {
+    *ret = 0;
     if (play_time_manager) {
-        u64 program_id = EmulationSession::GetProgramId(env, jprogramId);
+        u64 program_id = EmulationSession::GetProgramId(programId);
+        *ret = static_cast<int64_t>(play_time_manager->GetPlayTime(program_id));
+    }
+    return;
+}
+
+void Binder::NativeLibrary_playTimeManagerResetProgramPlayTime(const std::string& programId) {
+    if (play_time_manager) {
+        u64 program_id = EmulationSession::GetProgramId(programId);
         play_time_manager->ResetProgramPlayTime(program_id);
     }
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_playTimeManagerSetPlayTime(JNIEnv* env, jobject obj,
-                                                                jstring jprogramId, jlong playTimeSeconds) {
+void Binder::NativeLibrary_playTimeManagerSetPlayTime(const std::string& programId, int64_t playTimeSeconds) {
     if (play_time_manager) {
-        u64 program_id = EmulationSession::GetProgramId(env, jprogramId);
-        play_time_manager->SetPlayTime(program_id, u64(playTimeSeconds));
+        u64 program_id = EmulationSession::GetProgramId(programId);
+        play_time_manager->SetPlayTime(program_id, static_cast<u64>(playTimeSeconds));
     }
+    return;
 }
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getAppletLaunchPath(JNIEnv* env, jclass clazz,
-                                                                  jlong jid) {
+void Binder::NativeLibrary_getAppletLaunchPath(int64_t id, std::string* ret) {
     auto bis_system =
         EmulationSession::GetInstance().System().GetFileSystemController().GetSystemNANDContents();
     if (!bis_system) {
-        return Common::Android::ToJString(env, "");
+        *ret = "";
+        return;
     }
 
     auto applet_nca =
-        bis_system->GetEntry(static_cast<u64>(jid), FileSys::ContentRecordType::Program);
+        bis_system->GetEntry(static_cast<u64>(id), FileSys::ContentRecordType::Program);
     if (!applet_nca) {
-        return Common::Android::ToJString(env, "");
+        *ret = "";
+        return;
     }
 
-    return Common::Android::ToJString(env, applet_nca->GetFullPath());
+    *ret = applet_nca->GetFullPath();
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_setCurrentAppletId(JNIEnv* env, jclass clazz,
-                                                              jint jappletId) {
-    EmulationSession::GetInstance().SetAppletId(jappletId);
+void Binder::NativeLibrary_setCurrentAppletId(int32_t appletId) {
+    EmulationSession::GetInstance().SetAppletId(appletId);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_setCabinetMode(JNIEnv* env, jclass clazz,
-                                                          jint jcabinetMode) {
+void Binder::NativeLibrary_setCabinetMode(int32_t cabinetMode) {
     EmulationSession::GetInstance().System().GetFrontendAppletHolder().SetCabinetMode(
-        static_cast<Service::NFP::CabinetMode>(jcabinetMode));
+        static_cast<Service::NFP::CabinetMode>(cabinetMode));
+    return;
 }
 
-bool isFirmwarePresent() {
+static bool isFirmwarePresent() {
     return FirmwareManager::CheckFirmwarePresence(EmulationSession::GetInstance().System());
 }
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isFirmwareAvailable(JNIEnv* env, jclass clazz) {
-    return isFirmwarePresent();
+void Binder::NativeLibrary_isFirmwareAvailable(bool* ret) {
+    *ret = isFirmwarePresent();
+    return;
 }
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_firmwareVersion(JNIEnv* env, jclass clazz) {
+void Binder::NativeLibrary_firmwareVersion(std::string* ret) {
     const auto pair = Service::Set::GetInstalledFirmwareVersion(EmulationSession::GetInstance().System());
     const auto firmware_data = pair.first;
     const auto result = pair.second;
 
     if (result.IsError() || !isFirmwarePresent()) {
-        return Common::Android::ToJString(env, "N/A");
+        *ret = "N/A";
+        return;
     }
 
     const std::string display_version(firmware_data.display_version.data());
@@ -1527,157 +1337,130 @@ jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_firmwareVersion(JNIEnv* env, jclas
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_title);
 
-    return Common::Android::ToJString(env, display_version);
+    *ret = display_version;
+    return;
 }
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_gameRequiresFirmware(JNIEnv* env, jclass clazz, jstring jprogramId) {
-    auto program_id = EmulationSession::GetProgramId(env, jprogramId);
+void Binder::NativeLibrary_gameRequiresFirmware(const std::string& programId, bool* ret) {
+    auto program_id = EmulationSession::GetProgramId(programId);
 
-    return FirmwareManager::GameRequiresFirmware(program_id);
+    *ret = FirmwareManager::GameRequiresFirmware(program_id);
+    return;
 }
 
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_installKeys(JNIEnv* env, jclass clazz, jstring jpath, jstring jext) {
-    const auto path = Common::Android::GetJString(env, jpath);
-    const auto ext = Common::Android::GetJString(env, jext);
-
-    return static_cast<int>(FirmwareManager::InstallKeys(path, ext));
+static std::string GetKeyFileExtensionFromFrontend(const std::string& source) {
+    std::string extension;
+    FrontendClient::Instance().NativeLibrary_getFileExtension(source, &extension);
+    return extension;
 }
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getLosslessDllPath(JNIEnv* env, jclass clazz) {
-#ifdef HAS_LSFG
-    const auto path = VideoCore::FrameGen::GetLosslessDllPath();
-    return Common::Android::ToJString(env, Common::FS::PathToUTF8String(path));
-#else
-    return Common::Android::ToJString(env, "");
-#endif
+static bool CopyKeyFileToStorageFromFrontend(const std::string& source,
+                                              const std::string& destdir) {
+    bool copied = false;
+    FrontendClient::Instance().NativeLibrary_copyFileToStorage(source, destdir, &copied);
+    return copied;
 }
 
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_validateLosslessDll(JNIEnv* env, jclass clazz) {
-#ifdef HAS_LSFG
-    return static_cast<jint>(VideoCore::FrameGen::GetInstalledLosslessStatus());
-#else
-    return static_cast<jint>(VideoCore::FrameGen::LosslessStatus::NotInstalled);
-#endif
+void Binder::NativeLibrary_installKeys(const std::string& path, const std::string& ext, int32_t* ret) {
+    const FirmwareManager::KeyFileCallbacks callbacks{
+        &GetKeyFileExtensionFromFrontend,
+        &CopyKeyFileToStorageFromFrontend,
+    };
+    *ret = static_cast<int32_t>(FirmwareManager::InstallKeys(path, ext, &callbacks));
+    return;
 }
 
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_prepareLosslessDll(JNIEnv* env, jclass clazz) {
-#ifdef HAS_LSFG
-    return static_cast<jint>(VideoCore::FrameGen::BuildShaderCache());
-#else
-    return static_cast<jint>(VideoCore::FrameGen::LosslessStatus::NotInstalled);
-#endif
-}
-
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_removeLosslessDll(JNIEnv* env, jclass clazz) {
-#ifdef HAS_LSFG
-    return static_cast<jboolean>(VideoCore::FrameGen::RemoveInstalledLosslessDll());
-#else
-    return static_cast<jboolean>(false);
-#endif
-}
-
-jobjectArray Java_org_yuzu_yuzu_1emu_NativeLibrary_getPatchesForFile(JNIEnv* env, jobject jobj,
-                                                                     jstring jpath,
-                                                                     jstring jprogramId) {
-    const auto path = Common::Android::GetJString(env, jpath);
+void Binder::NativeLibrary_getPatchesForFile(const std::string& path, const std::string& programId, std::vector<IBackendPatch>* ret) {
+    *ret = std::vector<IBackendPatch>();
+    __android_log_print(ANDROID_LOG_INFO, "EDEN-META", "getPatchesForFile: %s", path.c_str());
     const auto vFile =
         Core::GetGameFileFromPath(EmulationSession::GetInstance().System().GetFilesystem(), path);
     if (vFile == nullptr) {
-        return nullptr;
+        __android_log_print(ANDROID_LOG_INFO, "EDEN-META", "getPatchesForFile: no vFile");
+        return;
     }
 
     auto& system = EmulationSession::GetInstance().System();
-    auto program_id = EmulationSession::GetProgramId(env, jprogramId);
+    auto program_id = EmulationSession::GetProgramId(programId);
     const FileSys::PatchManager pm{program_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};
     const auto loader = Loader::GetLoader(system, vFile);
+    if (!loader) {
+        __android_log_print(ANDROID_LOG_INFO, "EDEN-META",
+                            "getPatchesForFile: no loader for %s", path.c_str());
+        return;
+    }
 
     FileSys::VirtualFile update_raw;
     loader->ReadUpdateRaw(update_raw);
 
-    auto patches = pm.GetPatches(update_raw);
-    jobjectArray jpatchArray =
-        env->NewObjectArray(patches.size(), Common::Android::GetPatchClass(), nullptr);
-    int i = 0;
+    const auto patches = pm.GetPatches(update_raw);
+    ret->reserve(patches.size());
     for (const auto& patch : patches) {
-        jobject jpatch = env->NewObject(
-            Common::Android::GetPatchClass(), Common::Android::GetPatchConstructor(), patch.enabled,
-            Common::Android::ToJString(env, patch.name),
-            Common::Android::ToJString(env, patch.version), static_cast<jint>(patch.type),
-            Common::Android::ToJString(env, std::to_string(patch.program_id)),
-            Common::Android::ToJString(env, std::to_string(patch.title_id)),
-            static_cast<jlong>(patch.numeric_version), static_cast<jint>(patch.source));
-        env->SetObjectArrayElement(jpatchArray, i, jpatch);
-        ++i;
+        IBackendPatch out;
+        out.enabled = patch.enabled;
+        out.name = patch.name;
+        out.version = patch.version;
+        out.type = static_cast<int32_t>(patch.type);
+        out.program_id = static_cast<int64_t>(patch.program_id);
+        out.title_id = static_cast<int64_t>(patch.title_id);
+        out.numeric_version = static_cast<int64_t>(patch.numeric_version);
+        out.source = static_cast<int32_t>(patch.source);
+        ret->push_back(std::move(out));
     }
-    return jpatchArray;
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_removeUpdate(JNIEnv* env, jobject jobj,
-                                                        jstring jprogramId) {
-    auto program_id = EmulationSession::GetProgramId(env, jprogramId);
+void Binder::NativeLibrary_removeUpdate(const std::string& programId) {
+    auto program_id = EmulationSession::GetProgramId(programId);
     ContentManager::RemoveUpdate(EmulationSession::GetInstance().System().GetFileSystemController(),
                                  program_id);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_removeDLC(JNIEnv* env, jobject jobj,
-                                                     jstring jprogramId) {
-    auto program_id = EmulationSession::GetProgramId(env, jprogramId);
+void Binder::NativeLibrary_removeDLC(const std::string& programId) {
+    auto program_id = EmulationSession::GetProgramId(programId);
     ContentManager::RemoveAllDLC(EmulationSession::GetInstance().System(), program_id);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_removeMod(JNIEnv* env, jobject jobj, jstring jprogramId,
-                                                     jstring jname) {
-    auto program_id = EmulationSession::GetProgramId(env, jprogramId);
+void Binder::NativeLibrary_removeMod(const std::string& programId, const std::string& name) {
+    auto program_id = EmulationSession::GetProgramId(programId);
     ContentManager::RemoveMod(EmulationSession::GetInstance().System().GetFileSystemController(),
-                              program_id, Common::Android::GetJString(env, jname));
+                              program_id, name);
+    return;
 }
 
-jobjectArray Java_org_yuzu_yuzu_1emu_NativeLibrary_verifyInstalledContents(JNIEnv* env,
-                                                                           jobject jobj,
-                                                                           jobject jcallback) {
-    auto jlambdaClass = env->GetObjectClass(jcallback);
-    auto jlambdaInvokeMethod = env->GetMethodID(
-        jlambdaClass, "invoke", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    const auto callback = [env, jcallback, jlambdaInvokeMethod](size_t max, size_t progress) {
-        auto jwasCancelled = env->CallObjectMethod(jcallback, jlambdaInvokeMethod,
-                                                   Common::Android::ToJDouble(env, max),
-                                                   Common::Android::ToJDouble(env, progress));
-        return Common::Android::GetJBoolean(env, jwasCancelled);
+void Binder::NativeLibrary_verifyInstalledContents(std::vector<std::string>* ret) {
+    const auto callback = [](size_t max, size_t progress) {
+        bool value = false;
+        FrontendClient::Instance().NativeLibrary_updateProgress(max, progress, &value);
+        return value;
     };
 
     auto& session = EmulationSession::GetInstance();
-    std::vector<std::string> result = ContentManager::VerifyInstalledContents(
+    *ret = ContentManager::VerifyInstalledContents(
         session.System(), *session.GetContentProvider(), callback);
-    jobjectArray jresult = env->NewObjectArray(result.size(), Common::Android::GetStringClass(),
-                                               Common::Android::ToJString(env, ""));
-    for (size_t i = 0; i < result.size(); ++i) {
-        env->SetObjectArrayElement(jresult, i, Common::Android::ToJString(env, result[i]));
-    }
-    return jresult;
+    return;
 }
 
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_verifyGameContents(JNIEnv* env, jobject jobj,
-                                                              jstring jpath, jobject jcallback) {
-    auto jlambdaClass = env->GetObjectClass(jcallback);
-    auto jlambdaInvokeMethod = env->GetMethodID(
-        jlambdaClass, "invoke", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    const auto callback = [env, jcallback, jlambdaInvokeMethod](size_t max, size_t progress) {
-        auto jwasCancelled = env->CallObjectMethod(jcallback, jlambdaInvokeMethod,
-                                                   Common::Android::ToJDouble(env, max),
-                                                   Common::Android::ToJDouble(env, progress));
-        return Common::Android::GetJBoolean(env, jwasCancelled);
+void Binder::NativeLibrary_verifyGameContents(const std::string& path, int32_t* ret) {
+    const auto callback = [](size_t max, size_t progress) {
+        bool value = false;
+        FrontendClient::Instance().NativeLibrary_updateProgress(max, progress, &value);
+        return value;
     };
     auto& session = EmulationSession::GetInstance();
-    return static_cast<jint>(ContentManager::VerifyGameContents(
-        session.System(), Common::Android::GetJString(env, jpath), callback));
+    *ret = static_cast<int32_t>(ContentManager::VerifyGameContents(
+        session.System(), path, callback));
+    return;
 }
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getSavePath(JNIEnv* env, jobject jobj,
-                                                          jstring jprogramId) {
-    auto program_id = EmulationSession::GetProgramId(env, jprogramId);
+void Binder::NativeLibrary_getSavePath(const std::string& programId, std::string* ret) {
+    auto program_id = EmulationSession::GetProgramId(programId);
     if (program_id == 0) {
-        return Common::Android::ToJString(env, "");
+        *ret = "";
+        return;
     }
 
     auto& system = EmulationSession::GetInstance().System();
@@ -1691,555 +1474,281 @@ jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getSavePath(JNIEnv* env, jobject j
     auto vfsSaveDir = system.GetFilesystem()->OpenDirectory(Common::FS::PathToUTF8String(saveDir),
                                                             FileSys::OpenMode::Read);
 
-    const auto user_save_data_path = FileSys::SaveDataFactory::GetFullPath(
+    *ret = FileSys::SaveDataFactory::GetFullPath(
         {}, vfsSaveDir, FileSys::SaveDataSpaceId::User, FileSys::SaveDataType::Account, program_id,
         user_id->AsU128(), 0);
-    return Common::Android::ToJString(env, user_save_data_path);
+    return;
 }
 
-jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getDefaultProfileSaveDataRoot(JNIEnv* env,
-                                                                            jobject jobj,
-                                                                            jboolean jfuture) {
+void Binder::NativeLibrary_getDefaultProfileSaveDataRoot(bool future, std::string* ret) {
     Service::Account::ProfileManager manager;
     // TODO: Pass in a selected user once we get the relevant UI working
     const auto user_id = manager.GetUser(static_cast<std::size_t>(0));
     ASSERT(user_id);
 
-    const auto user_save_data_root =
-        FileSys::SaveDataFactory::GetUserGameSaveDataRoot(user_id->AsU128(), jfuture);
-    return Common::Android::ToJString(env, user_save_data_root);
+    *ret = FileSys::SaveDataFactory::GetUserGameSaveDataRoot(user_id->AsU128(), future);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_addFileToFilesystemProvider(JNIEnv* env, jobject jobj,
-                                                                       jstring jpath) {
-    EmulationSession::GetInstance().ConfigureFilesystemProvider(
-        Common::Android::GetJString(env, jpath));
+void Binder::NativeLibrary_addFileToFilesystemProvider(const std::string& path) {
+    EmulationSession::GetInstance().ConfigureFilesystemProvider(path);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_addGameFolderFileToFilesystemProvider(
-    JNIEnv* env, jobject jobj, jstring jpath) {
-    EmulationSession::GetInstance().ConfigureFilesystemProviderFromGameFolder(
-        Common::Android::GetJString(env, jpath));
+void Binder::NativeLibrary_addGameFolderFileToFilesystemProvider(const std::string& path) {
+    EmulationSession::GetInstance().ConfigureFilesystemProviderFromGameFolder(path);
+    return;
 }
 
-void Java_org_yuzu_yuzu_1emu_NativeLibrary_clearFilesystemProvider(JNIEnv* env, jobject jobj) {
-    EmulationSession::GetInstance().GetContentProvider()->ClearAllEntries();
+void Binder::NativeLibrary_clearFilesystemProvider() {
+    auto* provider = EmulationSession::GetInstance().GetContentProvider();
+    if (provider == nullptr) {
+        __android_log_print(ANDROID_LOG_INFO, "EDEN-META",
+                            "clearFilesystemProvider: provider is null");
+        return;
+    }
+    provider->ClearAllEntries();
+    return;
 }
 
-jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_areKeysPresent(JNIEnv* env, jobject jobj) {
-    auto& system = EmulationSession::GetInstance().System();
-    system.GetFileSystemController().CreateFactories(*system.GetFilesystem());
-    return ContentManager::AreKeysPresent();
-}
-
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_getVirtualAmiiboState(JNIEnv* env, jobject jobj) {
+void Binder::NativeLibrary_getVirtualAmiiboState(int32_t* ret) {
     if (!EmulationSession::GetInstance().IsRunning()) {
-        return static_cast<jint>(InputCommon::VirtualAmiibo::State::Disabled);
+        *ret = static_cast<int32_t>(InputCommon::VirtualAmiibo::State::Disabled);
+        return;
     }
 
     auto* virtual_amiibo =
         EmulationSession::GetInstance().GetInputSubsystem().GetVirtualAmiibo();
     if (virtual_amiibo == nullptr) {
-        return static_cast<jint>(InputCommon::VirtualAmiibo::State::Disabled);
+        *ret = static_cast<int32_t>(InputCommon::VirtualAmiibo::State::Disabled);
+        return;
     }
 
-    return static_cast<jint>(virtual_amiibo->GetCurrentState());
+    *ret = static_cast<int32_t>(virtual_amiibo->GetCurrentState());
+    return;
 }
 
-jint Java_org_yuzu_yuzu_1emu_NativeLibrary_loadAmiibo(JNIEnv* env, jobject jobj,
-                                                      jbyteArray jdata) {
-    if (!EmulationSession::GetInstance().IsRunning() || jdata == nullptr) {
-        return static_cast<jint>(InputCommon::VirtualAmiibo::Info::WrongDeviceState);
+void Binder::NativeLibrary_loadAmiibo(const std::vector<uint8_t>& data, int32_t* ret) {
+    if (!EmulationSession::GetInstance().IsRunning()) {
+        *ret = static_cast<int32_t>(InputCommon::VirtualAmiibo::Info::WrongDeviceState);
+        return;
     }
 
     auto* virtual_amiibo =
         EmulationSession::GetInstance().GetInputSubsystem().GetVirtualAmiibo();
     if (virtual_amiibo == nullptr) {
-        return static_cast<jint>(InputCommon::VirtualAmiibo::Info::Unknown);
+        *ret = static_cast<int32_t>(InputCommon::VirtualAmiibo::Info::Unknown);
+        return;
     }
 
-    const jsize length = env->GetArrayLength(jdata);
-    std::vector<u8> bytes(static_cast<std::size_t>(length));
-    if (length > 0) {
-        env->GetByteArrayRegion(jdata, 0, length,
-                                reinterpret_cast<jbyte*>(bytes.data()));
-    }
-
+    std::vector<u8> bytes(data.begin(), data.end());
     const auto info =
         virtual_amiibo->LoadAmiibo(std::span<u8>(bytes.data(), bytes.size()));
-    return static_cast<jint>(info);
+    *ret = static_cast<int32_t>(info);
+    return;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_org_yuzu_yuzu_1emu_NativeLibrary_initJvm(JNIEnv *env, jclass clazz) {
-    JavaVM *vm;
-    if (env->GetJavaVM(&vm) != JNI_OK)
-        return;
-
-    InitFFmpegOnLoad(vm);
-    Common::Android::Initialize(vm, env);
-    Common::Android::SoftwareKeyboard::InitJNI(env);
-    Common::Android::WebBrowser::InitJNI(env);
+void Binder::NativeLibrary_areKeysPresent(bool* ret) {
+    auto& system = EmulationSession::GetInstance().System();
+    system.GetFileSystemController().CreateFactories(*system.GetFilesystem());
+    *ret = ContentManager::AreKeysPresent();
+    return;
 }
 
-extern "C" void JNI_OnUnload(JavaVM* vm, [[maybe_unused]] void* reserved) {
-    JNIEnv* env;
-    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        return;
-    }
-
-    Common::Android::Shutdown(env);
-    Common::Android::SoftwareKeyboard::CleanupJNI(env);
-    Common::Android::WebBrowser::CleanupJNI(env);
-    AndroidMultiplayer::NetworkShutdown();
+void Binder::NativeLibrary_updatePowerState(int32_t percentage, bool isCharging, bool hasBattery) {
+    g_battery_percentage.store(percentage, std::memory_order_relaxed);
+    g_is_charging.store(isCharging, std::memory_order_relaxed);
+    g_has_battery.store(hasBattery, std::memory_order_relaxed);
+    return;
 }
 
-JNIEXPORT void JNICALL
-Java_org_yuzu_yuzu_1emu_NativeLibrary_initMultiplayer(
-        JNIEnv* env, [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_initMultiplayer() {
     if (multiplayer) {
         return;
     }
 
-#ifdef ENABLE_WEB_SERVICE
-    announce_multiplayer_session = std::make_shared<Core::AnnounceMultiplayerSession>(
-        &WebService::MakeRoomJsonBackend);
-#else
     announce_multiplayer_session = std::make_shared<Core::AnnounceMultiplayerSession>();
-#endif
 
     multiplayer = std::make_unique<AndroidMultiplayer>(s_instance.System(), announce_multiplayer_session);
     multiplayer->NetworkInit();
+    return;
 }
 
-JNIEXPORT jobjectArray JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayGetPublicRooms(
-        JNIEnv *env, [[maybe_unused]] jobject obj) {
-    return Common::Android::ToJStringArray(env, multiplayer->NetPlayGetPublicRooms());
-}
-
-JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayCreateRoom(
-        JNIEnv* env, [[maybe_unused]] jobject obj, jstring ipaddress, jint port,
-        jstring username, jstring preferredGameName, jlong preferredGameId, jstring password,
-        jstring room_name, jint max_players, jboolean isPublic) {
-    return static_cast<jint>(
-            multiplayer->NetPlayCreateRoom(Common::Android::GetJString(env, ipaddress), port,
-                              Common::Android::GetJString(env, username), Common::Android::GetJString(env, preferredGameName),
-                              preferredGameId,Common::Android::GetJString(env, password),
-                              Common::Android::GetJString(env, room_name), max_players, isPublic));
-}
-
-JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayJoinRoom(
-        JNIEnv* env, [[maybe_unused]] jobject obj, jstring ipaddress, jint port,
-        jstring username, jstring password) {
-    return static_cast<jint>(
-            multiplayer->NetPlayJoinRoom(Common::Android::GetJString(env, ipaddress), port,
-                            Common::Android::GetJString(env, username), Common::Android::GetJString(env, password)));
-}
-
-JNIEXPORT jobjectArray JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayRoomInfo(
-        JNIEnv* env, [[maybe_unused]] jobject obj) {
-    return Common::Android::ToJStringArray(env, multiplayer->NetPlayRoomInfo());
-}
-
-JNIEXPORT jboolean JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayIsJoined(
-        [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
-    return multiplayer->NetPlayIsJoined();
-}
-
-JNIEXPORT jboolean JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayIsHostedRoom(
-        [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
-    return multiplayer->NetPlayIsHostedRoom();
-}
-
-JNIEXPORT void JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlaySendMessage(
-        JNIEnv* env, [[maybe_unused]] jobject obj, jstring msg) {
-    multiplayer->NetPlaySendMessage(Common::Android::GetJString(env, msg));
-}
-
-JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayKickUser(
-        JNIEnv* env, [[maybe_unused]] jobject obj, jstring username) {
-    multiplayer->NetPlayKickUser(Common::Android::GetJString(env, username));
-}
-
-JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayLeaveRoom(
-        [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
-    multiplayer->NetPlayLeaveRoom();
-}
-
-JNIEXPORT jboolean JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayIsModerator(
-        [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
-    return multiplayer->NetPlayIsModerator();
-}
-
-JNIEXPORT jobjectArray JNICALL
-Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayGetBanList(
-        JNIEnv* env, [[maybe_unused]] jobject obj) {
-    return Common::Android::ToJStringArray(env, multiplayer->NetPlayGetBanList());
-}
-
-JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayBanUser(
-        JNIEnv* env, [[maybe_unused]] jobject obj, jstring username) {
-    multiplayer->NetPlayBanUser(Common::Android::GetJString(env, username));
-}
-
-JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayUnbanUser(
-        JNIEnv* env, [[maybe_unused]] jobject obj, jstring username) {
-    multiplayer->NetPlayUnbanUser(Common::Android::GetJString(env, username));
-}
-
-JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_updatePowerState(
-        JNIEnv* env,
-        jobject,
-        jint percentage,
-        jboolean isCharging,
-        jboolean hasBattery) {
-
-    g_battery_percentage.store(percentage, std::memory_order_relaxed);
-    g_is_charging.store(isCharging, std::memory_order_relaxed);
-    g_has_battery.store(hasBattery, std::memory_order_relaxed);
-}
-
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_isUpdateCheckerEnabled(
-        JNIEnv* env,
-        jobject obj) {
-#ifdef ENABLE_UPDATE_CHECKER
-    return JNI_TRUE;
-#else
-    return JNI_FALSE;
-#endif
-    }
-
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_isNightlyBuild(
-    JNIEnv* env,
-    jobject obj) {
-#ifdef NIGHTLY_BUILD
-    return JNI_TRUE;
-#else
-    return JNI_FALSE;
-#endif
-}
-
-#ifdef ENABLE_UPDATE_CHECKER
-
-
-JNIEXPORT jobject JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_checkForUpdate(
-        JNIEnv* env,
-        jobject obj) {
-    std::optional<Common::Net::Release> release = UpdateChecker::GetUpdate();
-    if (!release) return nullptr;
-
-    const std::string tag = release->tag_name;
-    const std::string title = release->name;
-    const std::string body = release->body;
-    const std::string url = release->html_url;
-
-    // Android *should* only ever define a single asset.
-    // If not, something has gone wrong, but the Kotlin side can handle it.
-    const auto assets = Common::Net::GetPlatformAssets(release.value());
-
-    jclass updateResultClass = env->FindClass("org/yuzu/yuzu_emu/NativeLibrary$UpdateResult");
-    if (!updateResultClass) {
-        LOG_ERROR(Frontend, "Could not find UpdateResult class");
-        return nullptr;
-    }
-
-    jmethodID updateResultCtor = env->GetMethodID(updateResultClass, "<init>", "()V");
-
-    if (!updateResultCtor) {
-        LOG_ERROR(Frontend, "Could not find UpdateResult ctor");
-        env->DeleteLocalRef(updateResultClass);
-        return nullptr;
-    }
-
-    jmethodID setTag = env->GetMethodID(updateResultClass, "setTag", "(Ljava/lang/String;)V");
-    jmethodID setTitle = env->GetMethodID(updateResultClass, "setTitle", "(Ljava/lang/String;)V");
-    jmethodID setBody = env->GetMethodID(updateResultClass, "setBody", "(Ljava/lang/String;)V");
-    jmethodID setUrl = env->GetMethodID(updateResultClass, "setUrl", "(Ljava/lang/String;)V");
-    jmethodID addAsset = env->GetMethodID(updateResultClass, "addAsset", "(Ljava/lang/String;)V");
-
-    jobject updateResult = env->NewObject(updateResultClass, updateResultCtor);
-
-    LOG_DEBUG(Frontend, "Tag: {}", tag);
-    LOG_DEBUG(Frontend, "Title: {}", title);
-    LOG_DEBUG(Frontend, "Body: {}", body);
-    LOG_DEBUG(Frontend, "Url: {}", url);
-
-    const auto jtag = env->NewStringUTF(tag.c_str());
-    const auto jtitle = env->NewStringUTF(title.c_str());
-    const auto jbody = env->NewStringUTF(body.c_str());
-    const auto jurl = env->NewStringUTF(url.c_str());
-
-    env->CallVoidMethod(updateResult, setTag, jtag);
-    env->CallVoidMethod(updateResult, setTitle, jtitle);
-    env->CallVoidMethod(updateResult, setBody, jbody);
-    env->CallVoidMethod(updateResult, setUrl, jurl);
-
-    // TODO(crueter): Handling for multiple assets?
-    // TODO(crueter): Digest verification
-    // Maybe another data class x(
-    for (const Common::Net::NamedAsset &a : assets) {
-        const auto jaurl = env->NewStringUTF(a.asset.browser_download_url.c_str());
-        env->CallVoidMethod(updateResult, addAsset, jaurl);
-        env->DeleteLocalRef(jaurl);
-    }
-
-    env->DeleteLocalRef(jtag);
-    env->DeleteLocalRef(jtitle);
-    env->DeleteLocalRef(jbody);
-    env->DeleteLocalRef(jurl);
-
-    env->DeleteLocalRef(updateResultClass);
-
-    return updateResult;
-}
-
-#endif
-
-JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getBuildVersion(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
-    return env->NewStringUTF(Common::g_build_version);
-}
-
-JNIEXPORT jobjectArray JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getAllUsers(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_getAllUsers(std::vector<std::string>* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
 
     manager.ResetUserSaveFile();
 
     if (manager.GetUserCount() == 0) {
-        manager.CreateNewUser(Common::UUID::MakeRandom(), "Eden");
+        manager.CreateNewUser(Common::UUID::MakeRandom(), "eden");
         manager.WriteUserSaveFile();
     }
 
     const auto& users = manager.GetAllUsers();
 
-    jclass string_class = env->FindClass("java/lang/String");
-    if (!string_class) {
-        return env->NewObjectArray(0, env->FindClass("java/lang/Object"), nullptr);
-    }
-
-    jsize valid_count = 0;
+    *ret = std::vector<std::string>();
     for (const auto& user : users) {
         if (user.IsValid()) {
-            valid_count++;
+            ret->push_back(user.FormattedString());
         }
     }
-
-    jobjectArray result = env->NewObjectArray(valid_count, string_class, nullptr);
-    if (!result) {
-        return env->NewObjectArray(0, string_class, nullptr);
-    }
-
-    // fill array sequentially with only valid users
-    jsize array_index = 0;
-    for (const auto& user : users) {
-        if (user.IsValid()) {
-            jstring uuid_str = env->NewStringUTF(user.FormattedString().c_str());
-            if (uuid_str) {
-                env->SetObjectArrayElement(result, array_index++, uuid_str);
-            }
-        }
-    }
-
-    return result;
+    return;
 }
 
-JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getUserUsername(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid) {
+void Binder::NativeLibrary_getUserUsername(const std::string& uuid, std::string* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto uuid = Common::UUID{uuid_string};
+    const auto user_uuid = Common::UUID{uuid};
 
     Service::Account::ProfileBase profile{};
-    if (!manager.GetProfileBase(uuid, profile)) {
-        jstring result = env->NewStringUTF("");
-        return result ? result : env->NewStringUTF("");
+    if (!manager.GetProfileBase(user_uuid, profile)) {
+        *ret = "";
+        return;
     }
 
-    const auto text = Common::StringFromFixedZeroTerminatedBuffer(
+    *ret = Common::StringFromFixedZeroTerminatedBuffer(
         reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
-    jstring result = env->NewStringUTF(text.c_str());
-    return result ? result : env->NewStringUTF("");
+    return;
 }
 
-JNIEXPORT jlong JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getUserCount(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_canCreateUser(bool* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    return static_cast<jlong>(manager.GetUserCount());
+    *ret = manager.CanSystemRegisterUser();
+    return;
 }
 
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_canCreateUser(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_createUser(const std::string& uuid, const std::string& username, bool* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    return manager.CanSystemRegisterUser();
-}
+    const auto user_uuid = Common::UUID{uuid};
 
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_createUser(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid,
-        jstring jusername) {
-    auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto username = Common::Android::GetJString(env, jusername);
-    const auto uuid = Common::UUID{uuid_string};
-
-    const auto result = manager.CreateNewUser(uuid, username);
+    const auto result = manager.CreateNewUser(user_uuid, username);
     if (result.IsSuccess()) {
         manager.WriteUserSaveFile();
-        return true;
+        *ret = true;
+        return;
     }
-    return false;
+    *ret = false;
+    return;
 }
 
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_updateUserUsername(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid,
-        jstring jusername) {
+void Binder::NativeLibrary_updateUserUsername(const std::string& uuid, const std::string& username, bool* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto username = Common::Android::GetJString(env, jusername);
-    const auto uuid = Common::UUID{uuid_string};
+    const auto user_uuid = Common::UUID{uuid};
 
     Service::Account::ProfileBase profile{};
-    if (!manager.GetProfileBase(uuid, profile)) {
-        return false;
+    if (!manager.GetProfileBase(user_uuid, profile)) {
+        *ret = false;
+        return;
     }
 
     std::fill(profile.username.begin(), profile.username.end(), '\0');
     std::copy(username.begin(), username.end(), profile.username.begin());
 
-    if (manager.SetProfileBase(uuid, profile)) {
+    if (manager.SetProfileBase(user_uuid, profile)) {
         manager.WriteUserSaveFile();
-        return true;
+        *ret = true;
+        return;
     }
-    return false;
+    *ret = false;
+    return;
 }
 
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_removeUser(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid) {
+void Binder::NativeLibrary_removeUser(const std::string& uuid, bool* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto uuid = Common::UUID{uuid_string};
+    const auto user_uuid = Common::UUID{uuid};
 
-    const auto user_index = manager.GetUserIndex(uuid);
+    const auto user_index = manager.GetUserIndex(user_uuid);
     if (!user_index) {
-        return false;
+        *ret = false;
+        return;
     }
 
     if (Settings::values.current_user.GetValue() == static_cast<s32>(*user_index)) {
         Settings::values.current_user = 0;
     }
 
-    if (manager.RemoveUser(uuid)) {
+    if (manager.RemoveUser(user_uuid)) {
         manager.WriteUserSaveFile();
         manager.ResetUserSaveFile();
-        return true;
+        *ret = true;
+        return;
     }
-    return false;
+    *ret = false;
+    return;
 }
 
-JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getCurrentUser(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_getCurrentUser(std::string* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
     const auto user_id = manager.GetUser(Settings::values.current_user.GetValue());
     if (!user_id) {
-        jstring result = env->NewStringUTF("");
-        return result ? result : env->NewStringUTF("");
+        *ret = "";
+        return;
     }
-    jstring result = env->NewStringUTF(user_id->FormattedString().c_str());
-    return result ? result : env->NewStringUTF("");
+    *ret = user_id->FormattedString();
+    return;
 }
 
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_setCurrentUser(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid) {
+void Binder::NativeLibrary_setCurrentUser(const std::string& uuid, bool* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto uuid = Common::UUID{uuid_string};
+    const auto user_uuid = Common::UUID{uuid};
 
-    const auto index = manager.GetUserIndex(uuid);
+    const auto index = manager.GetUserIndex(user_uuid);
     if (index) {
         Settings::values.current_user = static_cast<s32>(*index);
-        return true;
+        *ret = true;
+        return;
     }
-    return false;
+    *ret = false;
+    return;
 }
 
-JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getUserImagePath(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid) {
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto uuid = Common::UUID{uuid_string};
+void Binder::NativeLibrary_getUserImagePath(const std::string& uuid, std::string* ret) {
+    const auto user_uuid = Common::UUID{uuid};
 
     const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-        std::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
+        std::format("system/save/8000000000000010/su/avators/{}.jpg", user_uuid.FormattedString());
 
-    jstring result = Common::Android::ToJString(env, Common::FS::PathToUTF8String(path));
-    return result ? result : env->NewStringUTF("");
+    *ret = Common::FS::PathToUTF8String(path);
+    return;
 }
 
-JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_saveUserImage(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jstring juuid,
-        jstring jimagePath) {
-    const auto uuid_string = Common::Android::GetJString(env, juuid);
-    const auto uuid = Common::UUID{uuid_string};
-    const auto image_source = Common::Android::GetJString(env, jimagePath);
+void Binder::NativeLibrary_saveUserImage(const std::string& uuid, const std::string& imagePath, bool* ret) {
+    const auto user_uuid = Common::UUID{uuid};
 
     const auto dest_path = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-        std::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
+        std::format("system/save/8000000000000010/su/avators/{}.jpg", user_uuid.FormattedString());
 
     const auto dest_dir = dest_path.parent_path();
     if (!Common::FS::CreateDirs(dest_dir)) {
-        return false;
+        *ret = false;
+        return;
     }
 
     try {
-        std::filesystem::copy_file(image_source, dest_path,
+        std::filesystem::copy_file(imagePath, dest_path,
             std::filesystem::copy_options::overwrite_existing);
-        return true;
+        *ret = true;
     } catch (const std::filesystem::filesystem_error& e) {
         LOG_ERROR(Common_Filesystem, "Failed to copy image file: {}", e.what());
-        return false;
+        *ret = false;
     }
+    return;
 }
 
-JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_reloadProfiles(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_reloadProfiles() {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
     manager.ResetUserSaveFile();
 
     // create a default user if non exist
     if (manager.GetUserCount() == 0) {
-        manager.CreateNewUser(Common::UUID::MakeRandom(), "Eden");
+        manager.CreateNewUser(Common::UUID::MakeRandom(), "eden");
         manager.WriteUserSaveFile();
     }
 
     LOG_INFO(Service_ACC, "Profile manager reloaded, user count: {}", manager.GetUserCount());
+    return;
 }
 
-//  for firmware avatar images
+// for firmware avatar images
 static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
     if (!file) {
         return std::vector<uint8_t>();
@@ -2329,12 +1838,11 @@ static FileSys::VirtualDir GetFirmwareAvatarDirectory() {
     return extracted->GetSubdirectory("chara");
 }
 
-JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getFirmwareAvatarCount(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
+void Binder::NativeLibrary_getFirmwareAvatarCount(int32_t* ret) {
     const auto chara_dir = GetFirmwareAvatarDirectory();
     if (!chara_dir) {
-        return 0;
+        *ret = 0;
+        return;
     }
 
     int count = 0;
@@ -2343,16 +1851,15 @@ JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getFirmwareAvatarCo
             count++;
         }
     }
-    return count;
+    *ret = count;
+    return;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getFirmwareAvatarImage(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj,
-        jint index) {
+void Binder::NativeLibrary_getFirmwareAvatarImage(int32_t index, std::vector<uint8_t>* ret) {
+    *ret = std::vector<uint8_t>();
     const auto chara_dir = GetFirmwareAvatarDirectory();
     if (!chara_dir) {
-        return nullptr;
+        return;
     }
 
     int current_index = 0;
@@ -2362,33 +1869,222 @@ JNIEXPORT jbyteArray JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getFirmwareAv
         }
 
         if (current_index == index) {
-            auto image_data = DecompressYaz0(item);
-            if (image_data.empty()) {
-                return nullptr;
-            }
-
-            jbyteArray result = env->NewByteArray(image_data.size());
-            if (result) {
-                env->SetByteArrayRegion(result, 0, image_data.size(),
-                    reinterpret_cast<const jbyte*>(image_data.data()));
-            }
-            return result;
+            *ret = DecompressYaz0(item);
+            return;
         }
         current_index++;
     }
-
-    return nullptr;
+    return;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_org_yuzu_yuzu_1emu_NativeLibrary_getDefaultAccountBackupJpeg(
-        JNIEnv* env,
-        [[maybe_unused]] jobject obj) {
-    jbyteArray result = env->NewByteArray(Core::Constants::ACCOUNT_BACKUP_JPEG.size());
-    if (result) {
-        env->SetByteArrayRegion(result, 0, Core::Constants::ACCOUNT_BACKUP_JPEG.size(),
-            reinterpret_cast<const jbyte*>(Core::Constants::ACCOUNT_BACKUP_JPEG.data()));
+void Binder::NativeLibrary_getDefaultAccountBackupJpeg(std::vector<uint8_t>* ret) {
+    *ret = std::vector<uint8_t>(Core::Constants::ACCOUNT_BACKUP_JPEG.begin(),
+                                         Core::Constants::ACCOUNT_BACKUP_JPEG.end());
+    return;
+}
+
+void Binder::NetPlayManager_netPlayGetPublicRooms(std::vector<std::string>* ret) {
+    if (!multiplayer) {
+        *ret = std::vector<std::string>();
+        return;
     }
-    return result;
+    *ret = multiplayer->NetPlayGetPublicRooms();
+    return;
 }
 
-} // extern "C"
+void Binder::NetPlayManager_netPlayCreateRoom(const std::string& ipaddress, int32_t port, const std::string& username, const std::string& preferredGameName, int64_t preferredGameId, const std::string& password, const std::string& roomName, int32_t maxPlayers, bool isPublic, int32_t* ret) {
+    if (!multiplayer) {
+        *ret = static_cast<int32_t>(NetPlayStatus::NETWORK_ERROR);
+        return;
+    }
+    *ret = static_cast<int32_t>(
+            multiplayer->NetPlayCreateRoom(ipaddress, port, username, preferredGameName,
+                              static_cast<u64>(preferredGameId), password,
+                              roomName, maxPlayers, isPublic));
+    return;
+}
+
+void Binder::NetPlayManager_netPlayJoinRoom(const std::string& ipaddress, int32_t port, const std::string& username, const std::string& password, int32_t* ret) {
+    if (!multiplayer) {
+        *ret = static_cast<int32_t>(NetPlayStatus::NETWORK_ERROR);
+        return;
+    }
+    *ret = static_cast<int32_t>(
+            multiplayer->NetPlayJoinRoom(ipaddress, port, username, password));
+    return;
+}
+
+void Binder::NetPlayManager_netPlayRoomInfo(std::vector<std::string>* ret) {
+    if (!multiplayer) {
+        *ret = std::vector<std::string>();
+        return;
+    }
+    *ret = multiplayer->NetPlayRoomInfo();
+    return;
+}
+
+void Binder::NetPlayManager_netPlayIsJoined(bool* ret) {
+    *ret = multiplayer && multiplayer->NetPlayIsJoined();
+    return;
+}
+
+void Binder::NetPlayManager_netPlaySendMessage(const std::string& msg) {
+    if (multiplayer) {
+        multiplayer->NetPlaySendMessage(msg);
+    }
+    return;
+}
+
+void Binder::NetPlayManager_netPlayKickUser(const std::string& username) {
+    if (multiplayer) {
+        multiplayer->NetPlayKickUser(username);
+    }
+    return;
+}
+
+void Binder::NetPlayManager_netPlayLeaveRoom() {
+    if (multiplayer) {
+        multiplayer->NetPlayLeaveRoom();
+    }
+    return;
+}
+
+void Binder::NetPlayManager_netPlayIsModerator(bool* ret) {
+    *ret = multiplayer && multiplayer->NetPlayIsModerator();
+    return;
+}
+
+void Binder::NetPlayManager_netPlayGetBanList(std::vector<std::string>* ret) {
+    if (!multiplayer) {
+        *ret = std::vector<std::string>();
+        return;
+    }
+    *ret = multiplayer->NetPlayGetBanList();
+    return;
+}
+
+void Binder::NetPlayManager_netPlayBanUser(const std::string& username) {
+    if (multiplayer) {
+        multiplayer->NetPlayBanUser(username);
+    }
+    return;
+}
+
+void Binder::NetPlayManager_netPlayUnbanUser(const std::string& username) {
+    if (multiplayer) {
+        multiplayer->NetPlayUnbanUser(username);
+    }
+    return;
+}
+
+void Binder::GpuDriverHelper_supportsCustomDriverLoading(bool* ret) {
+#ifdef ARCHITECTURE_arm64
+    // If the KGSL device exists custom drivers can be loaded using adrenotools
+    *ret = SupportsCustomDriver();
+#else
+    *ret = false;
+#endif
+    return;
+}
+
+void Binder::GpuDriverHelper_getSystemDriverInfo(const std::string& hookLibPath, std::vector<std::string>* ret) {
+    *ret = std::vector<std::string>(2);
+#ifdef ARCHITECTURE_arm64
+    AImageReader* image_reader = nullptr;
+    ANativeWindow* native_window = nullptr;
+    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+    AImageReader_newWithUsage(1, 1, AIMAGE_FORMAT_RGBA_8888, usage, 2, &image_reader);
+    AImageReader_getWindow(image_reader, &native_window);
+    const char* file_redirect_dir_{};
+    int featureFlags{};
+    auto handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hookLibPath.c_str(),
+                                             nullptr, nullptr, file_redirect_dir_, nullptr);
+    // The IPC backend is not an app-zygote child, so adrenotools' loader hook can
+    // fail here; a plain dlopen of the public loader is a valid substitute.
+    if (!handle) {
+        handle = dlopen("libvulkan.so", RTLD_NOW);
+    }
+    if (!handle) {
+        LOG_ERROR(Render_Vulkan, "getSystemDriverInfo: no Vulkan loader available");
+        AImageReader_delete(image_reader);
+        return;
+    }
+    auto driver_library = std::make_shared<Common::DynamicLibrary>(handle);
+    auto window =
+        std::make_unique<EmuWindow_Android>(native_window, driver_library);
+
+    try {
+        Vulkan::vk::InstanceDispatch dld;
+        Vulkan::vk::Instance vk_instance = Vulkan::CreateInstance(
+            *driver_library, dld, VK_API_VERSION_1_1, Core::Frontend::WindowSystemType::Android);
+
+        auto surface = Vulkan::CreateSurface(vk_instance, window->GetWindowInfo());
+
+        auto device = Vulkan::CreateDevice(vk_instance, dld, *surface);
+
+        auto driver_version = device.GetDriverVersion();
+        auto version_string =
+            std::format("{}.{}.{}", VK_API_VERSION_MAJOR(driver_version),
+                        VK_API_VERSION_MINOR(driver_version), VK_API_VERSION_PATCH(driver_version));
+        auto driver_name = device.GetDriverName();
+
+        (*ret)[0] = version_string;
+        (*ret)[1] = driver_name;
+    } catch (const std::exception& e) {
+        LOG_ERROR(Render_Vulkan, "getSystemDriverInfo probe failed: {}", e.what());
+    }
+
+    window.reset();
+    AImageReader_delete(image_reader);
+#else
+    (*ret)[0] = "1.1.0"; // Assume lowest Vulkan level
+    (*ret)[1] = "generic";
+#endif
+    return;
+}
+
+void Binder::GpuDriverHelper_getGpuModel(const std::string& hookLibPath, std::string* ret) {
+#ifdef ARCHITECTURE_arm64
+    AImageReader* image_reader = nullptr;
+    ANativeWindow* native_window = nullptr;
+    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+    AImageReader_newWithUsage(1, 1, AIMAGE_FORMAT_RGBA_8888, usage, 2, &image_reader);
+    AImageReader_getWindow(image_reader, &native_window);
+    const char* file_redirect_dir_{};
+    int featureFlags{};
+    auto handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hookLibPath.c_str(),
+                                             nullptr, nullptr, file_redirect_dir_, nullptr);
+    if (!handle) {
+        handle = dlopen("libvulkan.so", RTLD_NOW);
+    }
+    if (!handle) {
+        LOG_ERROR(Render_Vulkan, "getGpuModel: no Vulkan loader available");
+        AImageReader_delete(image_reader);
+        return;
+    }
+    auto driver_library = std::make_shared<Common::DynamicLibrary>(handle);
+    auto window =
+        std::make_unique<EmuWindow_Android>(native_window, driver_library);
+
+    try {
+        Vulkan::vk::InstanceDispatch dld;
+        Vulkan::vk::Instance vk_instance = Vulkan::CreateInstance(
+            *driver_library, dld, VK_API_VERSION_1_1, Core::Frontend::WindowSystemType::Android);
+
+    auto surface = Vulkan::CreateSurface(vk_instance, window->GetWindowInfo());
+
+    auto device = Vulkan::CreateDevice(vk_instance, dld, *surface);
+
+    *ret = std::string{device.GetModelName()};
+
+    } catch (const std::exception& e) {
+        LOG_ERROR(Render_Vulkan, "getGpuModel probe failed: {}", e.what());
+    }
+
+    window.reset();
+    AImageReader_delete(image_reader);
+#else
+    *ret = "no-info";
+#endif
+    return;
+}

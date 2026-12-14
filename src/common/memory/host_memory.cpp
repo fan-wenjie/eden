@@ -26,6 +26,8 @@ module;
 #define _GNU_SOURCE
 #endif
 #include <boost/icl/interval_set.hpp>
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -71,6 +73,16 @@ module;
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
 #endif
+#endif
+
+#if defined(__ANDROID__)
+// Filled in by the backend's main() from libpreload's exports, which are copied
+// out before the library is unloaded. These declarations must stay in the global
+// module fragment: inside the module purview the compiler gives them
+// module-mangled names and emits a local zero-initialized copy that never binds
+// to the definition in main.o.
+extern void* virtual_base;
+extern size_t virtual_last;
 #endif
 
 module common.memory;
@@ -434,6 +446,7 @@ private:
 
 #ifdef ARCHITECTURE_arm64
 
+#if !defined(__ANDROID__)
 static void* ChooseVirtualBase(size_t virtual_size) {
     constexpr uintptr_t Map39BitSize = (1ULL << 39);
     constexpr uintptr_t Map36BitSize = (1ULL << 36);
@@ -471,9 +484,11 @@ static void* ChooseVirtualBase(size_t virtual_size) {
 
     return MAP_FAILED;
 }
+#endif // !__ANDROID__
 
 #else
 
+#if !defined(__ANDROID__)
 static void* ChooseVirtualBase(size_t virtual_size) {
 #if defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__) || defined(__sun__) || defined(__HAIKU__) || defined(__managarm__) || defined(__AIX__)
     void* virtual_base = mmap(nullptr, virtual_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_ALIGNED_SUPER | MAP_NOCORE, -1, 0);
@@ -482,6 +497,7 @@ static void* ChooseVirtualBase(size_t virtual_size) {
 #endif
     return mmap(nullptr, virtual_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_NOCORE, -1, 0);
 }
+#endif // !__ANDROID__
 
 #endif
 
@@ -588,6 +604,21 @@ public:
         }
 
         // Virtual memory initialization
+#if defined(__ANDROID__)
+        // main() validated libpreload's reservation before the core was created:
+        // the whole guest address space is mapped at a fixed location, so guest
+        // addresses are host addresses directly (identity mapping).
+        virtual_base = virtual_map_base = static_cast<u8*>(::virtual_base);
+        const size_t fixed_size =
+            ::virtual_last - reinterpret_cast<uintptr_t>(::virtual_base);
+#if defined(__linux__)
+        madvise(virtual_base, fixed_size, MADV_HUGEPAGE);
+#endif
+        free_manager.SetAddressSpace(virtual_base, fixed_size);
+        LOG_INFO(HW_Memory, "identity arena at {:#x}..{:#x} (offset-free)",
+                 reinterpret_cast<uintptr_t>(virtual_base),
+                 reinterpret_cast<uintptr_t>(virtual_base) + fixed_size);
+#else
         virtual_base = virtual_map_base = static_cast<u8*>(ChooseVirtualBase(virtual_size));
         if (virtual_base == MAP_FAILED) {
             LOG_CRITICAL(HW_Memory, "mmap failed: {}", strerror(errno));
@@ -597,6 +628,7 @@ public:
         madvise(virtual_base, virtual_size, MADV_HUGEPAGE);
 #endif
         free_manager.SetAddressSpace(virtual_base, virtual_size);
+#endif
         return true;
     }
 
@@ -613,11 +645,18 @@ public:
     }
 
     void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms) {
+        u8* map_base;
+#if defined(__ANDROID__)
+        // Identity mapping: the offset already is the absolute address.
+        map_base = reinterpret_cast<u8*>(virtual_offset);
+#else
         // Intersect the range with our address space.
         AdjustMap(&virtual_offset, &length);
+        map_base = virtual_base + virtual_offset;
+#endif
 
         // We are removing a placeholder.
-        free_manager.AllocateBlock(virtual_base + virtual_offset, length);
+        free_manager.AllocateBlock(map_base, length);
 
         // Deduce mapping protection flags.
         int prot_flags = PROT_NONE;
@@ -630,28 +669,44 @@ public:
             prot_flags |= PROT_EXEC;
 #endif
         int flags = (fd >= 0 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
-        void* ret = mmap(virtual_base + virtual_offset, length, prot_flags, flags, fd, host_offset);
-        ASSERT_MSG(ret != MAP_FAILED, "mmap: {} {}", strerror(errno), fd);
+        void* ret = mmap(map_base, length, prot_flags, flags, fd, host_offset);
+        ASSERT_MSG(ret != MAP_FAILED,
+                   "arena mmap failed at {:#x} len={:#x} fd_off={:#x}: {} (fd={})",
+                   reinterpret_cast<uintptr_t>(map_base), length, host_offset, strerror(errno), fd);
     }
 
     void Unmap(size_t virtual_offset, size_t length) {
         // The method name is wrong. We're still talking about the virtual range.
         // We don't want to unmap, we want to reserve this memory.
 
+        u8* map_base;
+#if defined(__ANDROID__)
+        // Identity mapping: the offset already is the absolute address.
+        map_base = reinterpret_cast<u8*>(virtual_offset);
+#else
         // Intersect the range with our address space.
         AdjustMap(&virtual_offset, &length);
+        map_base = virtual_base + virtual_offset;
+#endif
 
         // Merge with any adjacent placeholder mappings.
         auto [merged_pointer, merged_size] =
-            free_manager.FreeBlock(virtual_base + virtual_offset, length);
+            free_manager.FreeBlock(map_base, length);
 
         void* ret = mmap(merged_pointer, merged_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         ASSERT_MSG(ret != MAP_FAILED, "mmap: {}", strerror(errno));
     }
 
     void Protect(size_t virtual_offset, size_t length, bool read, bool write, bool execute) {
+        u8* map_base;
+#if defined(__ANDROID__)
+        // Identity mapping: the offset already is the absolute address.
+        map_base = reinterpret_cast<u8*>(virtual_offset);
+#else
         // Intersect the range with our address space.
         AdjustMap(&virtual_offset, &length);
+        map_base = virtual_base + virtual_offset;
+#endif
 
         int flags = PROT_NONE;
         if (read) {
@@ -665,12 +720,16 @@ public:
             flags |= PROT_EXEC;
         }
 #endif
-        int ret = mprotect(virtual_base + virtual_offset, length, flags);
+        int ret = mprotect(map_base, length, flags);
         ASSERT_MSG(ret == 0, "mprotect failed: {}", strerror(errno));
     }
 
     void EnableDirectMappedAddress() {
+#if defined(__ANDROID__)
+        // The fixed identity mapping is already direct.
+#else
         virtual_base = nullptr;
+#endif
     }
 
     const size_t backing_size; ///< Size of the backing memory in bytes
@@ -683,10 +742,14 @@ public:
 private:
     /// Release all resources in the object
     void Release() {
+#if !defined(__ANDROID__)
+        // The fixed reservation belongs to libpreload for the process lifetime,
+        // so there is nothing to unmap on Android.
         if (virtual_map_base != MAP_FAILED) {
             int ret = munmap(virtual_map_base, virtual_size);
             ASSERT_MSG(ret == 0, "munmap failed: {}", strerror(errno));
         }
+#endif
 
         if (backing_base != MAP_FAILED) {
             int ret = munmap(backing_base, backing_size);
@@ -739,12 +802,19 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
     impl = std::make_unique<HostMemory::Impl>(AlignUp(backing_size, PageAlignment), AlignUp(virtual_size, PageAlignment) + HugePageSize);
     if (impl->Init()) {
         backing_base = impl->backing_base;
+#if defined(__ANDROID__)
+        // Identity mapping: guest addresses are host addresses, so there is
+        // no arena base to report or add.
+        virtual_base = nullptr;
+        virtual_base_offset = 0;
+#else
         virtual_base = impl->virtual_base;
         if (virtual_base) {
             // Ensure the virtual base is aligned to the L2 block size.
             virtual_base = reinterpret_cast<u8*>(Common::AlignUp(uintptr_t(virtual_base), HugePageSize));
             virtual_base_offset = virtual_base - impl->virtual_base;
         }
+#endif
     } else {
         LOG_WARNING(HW_Memory, "Platform can support fastmem, but can't create it");
         fallback_buffer = true;
@@ -778,7 +848,13 @@ void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, M
     ASSERT(length % PageAlignment == 0);
     ASSERT(virtual_offset + length <= virtual_size);
     ASSERT(host_offset + length <= backing_size);
+#if defined(__ANDROID__)
+    // The fixed identity mapping reports a null virtual base; impl alone
+    // decides whether fastmem is available on Android.
+    if (length == 0 || !impl) {
+#else
     if (length == 0 || !virtual_base || !impl) {
+#endif
         return;
     }
     impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms);
@@ -790,7 +866,13 @@ void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap)
     ASSERT(virtual_offset % PageAlignment == 0);
     ASSERT(length % PageAlignment == 0);
     ASSERT(virtual_offset + length <= virtual_size);
+#if defined(__ANDROID__)
+    // The fixed identity mapping reports a null virtual base; impl alone
+    // decides whether fastmem is available on Android.
+    if (length == 0 || !impl) {
+#else
     if (length == 0 || !virtual_base || !impl) {
+#endif
         return;
     }
     impl->Unmap(virtual_offset + virtual_base_offset, length);
@@ -802,7 +884,13 @@ void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission 
     ASSERT(virtual_offset % PageAlignment == 0);
     ASSERT(length % PageAlignment == 0);
     ASSERT(virtual_offset + length <= virtual_size);
+#if defined(__ANDROID__)
+    // The fixed identity mapping reports a null virtual base; impl alone
+    // decides whether fastmem is available on Android.
+    if (length == 0 || !impl) {
+#else
     if (length == 0 || !virtual_base || !impl) {
+#endif
         return;
     }
     const bool read = True(perm & MemoryPermission::Read);

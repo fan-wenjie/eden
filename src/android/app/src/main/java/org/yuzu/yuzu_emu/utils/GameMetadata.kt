@@ -6,24 +6,37 @@
 
 package org.yuzu.yuzu_emu.utils
 
+import org.yuzu.yuzu_emu.Backend
+import org.yuzu.yuzu_emu.backendCall
+
 object GameMetadata {
-    external fun getIsValid(path: String): Boolean
+    fun getIsValid(path: String) =
+        backendCall(Backend.stub::GameMetadata_getIsValid, path)
 
-    external fun getTitle(path: String): String
+    fun getTitle(path: String) =
+        backendCall(Backend.stub::GameMetadata_getTitle, path)
 
-    external fun getProgramId(path: String): String
+    fun getProgramId(path: String) =
+        backendCall(Backend.stub::GameMetadata_getProgramId, path)
 
-    external fun getDeveloper(path: String): String
+    fun getDeveloper(path: String) =
+        backendCall(Backend.stub::GameMetadata_getDeveloper, path)
 
-    external fun getVersion(path: String, reload: Boolean): String
+    fun getVersion(path: String, reload: Boolean) =
+        backendCall(Backend.stub::GameMetadata_getVersion, path, reload)
 
-    external fun getIcon(path: String): ByteArray
+    fun getIcon(path: String) =
+        backendCall(Backend.stub::GameMetadata_getIcon, path)
 
-    external fun getBanner(path: String): ByteArray
+    fun getBanner(path: String) =
+        backendCall(Backend.stub::GameMetadata_getBanner, path)
 
-    external fun getLogo(path: String): ByteArray
+    fun getLogo(path: String) =
+        backendCall(Backend.stub::GameMetadata_getLogo, path)
 
-    external fun getIsHomebrew(path: String): Boolean
+    fun getIsHomebrew(path: String) =
+        backendCall(Backend.stub::GameMetadata_getIsHomebrew, path)
 
-    external fun resetMetadata()
+    fun resetMetadata() =
+        backendCall(Backend.stub::GameMetadata_resetMetadata)
 }

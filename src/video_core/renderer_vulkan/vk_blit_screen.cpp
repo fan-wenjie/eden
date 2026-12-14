@@ -13,14 +13,14 @@
 #include "video_core/renderer_vulkan/present/filters.h"
 #include "video_core/renderer_vulkan/present/layer.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
-#include "video_core/renderer_vulkan/vk_present_manager.h"
+#include "video_core/renderer_vulkan/vk_present_manager_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 import common.settings;
 
 namespace Vulkan {
 
-BlitScreen::BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory_, const Device& device_, MemoryAllocator& memory_allocator_, PresentManager& present_manager_, Scheduler& scheduler_, const PresentFilters& filters_)
+BlitScreen::BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory_, const Device& device_, MemoryAllocator& memory_allocator_, PresentManager& present_manager_, Scheduler& scheduler_, const PresentFilters& filters_, bool owns_present_frames_)
     : device_memory{device_memory_}
     , memory_allocator{memory_allocator_}
     , present_manager{present_manager_}
@@ -29,6 +29,7 @@ BlitScreen::BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory_, const 
     , image_count{1}
     , image_index{0}
     , swapchain_view_format{VK_FORMAT_B8G8R8A8_UNORM}
+    , owns_present_frames{owns_present_frames_}
 {}
 
 BlitScreen::~BlitScreen() = default;
@@ -133,8 +134,24 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         SetWindowAdaptPass(device);
 
         if (presentation_recreate_required) {
+#if defined(__ANDROID__)
+            // This keeps upstream's decision tree: every BlitScreen calls RecreateFrame for its
+            // own frame. The Android-only extension is RecreateAllFrames, and it is legal only
+            // for the display ring owner when any slot still has the old window extent.
+            if (owns_present_frames &&
+                present_manager.NeedsRecreateAll(layout.width, layout.height)) {
+                present_manager.RecreateAllFrames(layout.width, layout.height,
+                                                  swapchain_view_format,
+                                                  window_adapt->GetRenderPass());
+            } else {
+                present_manager.RecreateFrame(frame, layout.width, layout.height,
+                                              swapchain_view_format,
+                                              window_adapt->GetRenderPass(), storage_required);
+            }
+#else
             present_manager.RecreateFrame(frame, layout.width, layout.height, swapchain_view_format,
                                           window_adapt->GetRenderPass(), storage_required);
+#endif
         }
 
         image_index = 0;
@@ -158,6 +175,17 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
 
     window_adapt->Draw(device, rasterizer, scheduler, image_index, layers, framebuffers, layout, frame,
                        overlay_panels);
+
+#if defined(__ANDROID__)
+    // Debug sidecar for the frame dumps: which layout produced this frame and where the guest
+    // content sits inside it. Only display frames belong to PresentManager's slot pool.
+    if (owns_present_frames) {
+        present_manager.SetFrameLayout(frame, layout.width, layout.height,
+                                       static_cast<s32>(layout.screen.left),
+                                       static_cast<s32>(layout.screen.top),
+                                       layout.screen.GetWidth(), layout.screen.GetHeight());
+    }
+#endif
 
     if (++image_index >= image_count) {
         image_index = 0;

@@ -24,6 +24,7 @@
 #endif
 
 #ifdef __ANDROID__
+#include "common/fs/fs_android.h"
 #endif
 
 import common.fs;

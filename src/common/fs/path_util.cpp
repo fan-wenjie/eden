@@ -59,6 +59,10 @@ module;
 #include "common/assert.h"
 #include "common/logging.h"
 
+#ifdef __ANDROID__
+#include "common/fs/fs_android.h"
+#endif
+
 module common.fs;
 
 import common.container;
@@ -66,10 +70,6 @@ import common.container;
 import :fs;
 import :paths;
 import :path_util;
-
-#ifdef __ANDROID__
-import :android;
-#endif
 
 namespace Common::FS {
 

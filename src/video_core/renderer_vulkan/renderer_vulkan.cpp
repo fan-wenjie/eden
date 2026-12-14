@@ -29,7 +29,9 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
+#if !defined(__ANDROID__)
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#endif
 #include "video_core/textures/decoders.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -38,10 +40,6 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_surface.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
-#ifdef __ANDROID__
-#include <jni.h>
-#endif
-
 import common.settings;
 import common.frontend;
 
@@ -77,6 +75,18 @@ constexpr VkExtent3D CaptureImageExtent{
 };
 
 constexpr VkFormat CaptureFormat = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+
+vk::SurfaceKHR CreateRenderSurface(
+    [[maybe_unused]] const vk::Instance& instance,
+    [[maybe_unused]] const Core::Frontend::EmuWindow::WindowSystemInfo& window_info) {
+#if defined(__ANDROID__)
+    // Window system integration lives in the frontend process; the backend renders into shared
+    // AHardwareBuffers and does not need a Vulkan surface.
+    return {};
+#else
+    return CreateSurface(instance, window_info);
+#endif
+}
 
 std::string GetReadableVersion(u32 version) {
     return std::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
@@ -149,12 +159,14 @@ try
     // Create debug messenger if debug is enabled
     , debug_messenger(Settings::values.renderer_debug ? CreateDebugUtilsCallback(instance)
                                                     : vk::DebugUtilsMessenger{})
-    // Create surface
-    , surface(CreateSurface(instance, render_window.GetWindowInfo()))
+    , surface(CreateRenderSurface(instance, render_window.GetWindowInfo()))
     , device(CreateDevice(instance, dld, *surface))
     , memory_allocator(device)
     , state_tracker()
     , scheduler(device, state_tracker)
+#if defined(__ANDROID__)
+    , present_manager(instance, device, scheduler, PresentHooks())
+#else
     , swapchain(*surface,
                 device,
                 scheduler,
@@ -167,24 +179,28 @@ try
                       scheduler,
                       swapchain,
                       surface)
+#endif
     , blit_swapchain(device_memory,
                    device,
                    memory_allocator,
                    present_manager,
                    scheduler,
-                   PresentFiltersForDisplay)
+                   PresentFiltersForDisplay,
+                   true)
     , blit_capture(device_memory,
                    device,
                    memory_allocator,
                    present_manager,
                    scheduler,
-                   PresentFiltersForDisplay)
+                   PresentFiltersForDisplay,
+                   false)
     , blit_applet(device_memory,
                   device,
                   memory_allocator,
                   present_manager,
                   scheduler,
-                  PresentFiltersForAppletCapture)
+                  PresentFiltersForAppletCapture,
+                  false)
     , rasterizer(render_window, gpu, device_memory, device, memory_allocator, state_tracker, scheduler)
 #ifdef HAS_LSFG
     , frame_gen(memory_allocator, scheduler)
@@ -231,7 +247,12 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
                                render_window.GetFramebufferLayout(),
                                present_manager.SwapchainImageCount(),
-                               swapchain.GetImageViewFormat());
+#if defined(__ANDROID__)
+                               present_manager.FrameViewFormat()
+#else
+                               swapchain.GetImageViewFormat()
+#endif
+    );
 
 #ifdef HAS_LSFG
     void(frame_gen.WantedGenerations(present_manager.MaxExtraFrames()));

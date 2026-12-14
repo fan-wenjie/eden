@@ -60,7 +60,6 @@ public:
     bool NetworkInit();
 
     void AddNetPlayMessage(int status, const std::string& msg);
-    void AddNetPlayMessage(jint type, jstring msg);
 
     void ClearChat();
 
@@ -75,8 +74,6 @@ public:
     std::vector<std::string> NetPlayRoomInfo();
 
     bool NetPlayIsJoined();
-
-    bool NetPlayIsHostedRoom();
 
     bool NetPlayIsModerator();
 

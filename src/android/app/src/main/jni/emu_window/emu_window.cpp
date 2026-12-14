@@ -23,7 +23,6 @@
 #include "jni/native.h"
 
 import common.settings;
-import common.android;
 
 void EmuWindow_Android::OnSurfaceChanged(ANativeWindow* surface) {
     if (!surface) {
@@ -40,14 +39,25 @@ void EmuWindow_Android::OnSurfaceChanged(ANativeWindow* surface) {
         return;
     }
 
-    m_window_width = ANativeWindow_getWidth(surface);
-    m_window_height = ANativeWindow_getHeight(surface);
-
-    // Ensures that we emulate with the correct aspect ratio.
-    UpdateCurrentFramebufferLayout(m_window_width, m_window_height);
+    ApplySurfaceSize(static_cast<u32>(ANativeWindow_getWidth(surface)),
+                     static_cast<u32>(ANativeWindow_getHeight(surface)));
 
     window_info.render_surface = reinterpret_cast<void*>(surface);
     UpdateFrameRateHint();
+}
+
+void EmuWindow_Android::ApplySurfaceSize(u32 width, u32 height) {
+    if (width == 0 || height == 0) {
+        return;
+    }
+    if (static_cast<u32>(m_window_width) == width && static_cast<u32>(m_window_height) == height) {
+        return;
+    }
+    m_window_width = width;
+    m_window_height = height;
+
+    // Ensures that we emulate with the correct aspect ratio.
+    UpdateCurrentFramebufferLayout(width, height);
 }
 
 void EmuWindow_Android::OnTouchPressed(int id, float x, float y) {
@@ -69,12 +79,6 @@ void EmuWindow_Android::OnTouchReleased(int id) {
 void EmuWindow_Android::OnFrameDisplayed() {
     UpdateObservedFrameRate();
     UpdateFrameRateHint();
-
-    if (!m_first_frame) {
-        Common::Android::RunJNIOnFiber<void>(
-            [&](JNIEnv* env) { EmulationSession::GetInstance().OnEmulationStarted(); });
-        m_first_frame = true;
-    }
 }
 
 void EmuWindow_Android::UpdateObservedFrameRate() {
@@ -260,11 +264,16 @@ EmuWindow_Android::EmuWindow_Android(ANativeWindow* surface,
     : m_driver_library{driver_library} {
     LOG_INFO(Frontend, "initializing");
 
+    window_info.type = Core::Frontend::WindowSystemType::Android;
+
     if (!surface) {
-        LOG_CRITICAL(Frontend, "surface is nullptr");
+        LOG_INFO(Frontend, "no surface, the frontend reports the display size over IPC");
         return;
     }
 
     OnSurfaceChanged(surface);
-    window_info.type = Core::Frontend::WindowSystemType::Android;
+}
+
+void EmuWindow_Android::OnSurfaceSizeChanged(u32 width, u32 height) {
+    ApplySurfaceSize(width, height);
 }
